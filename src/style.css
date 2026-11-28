@@ -3394,6 +3394,13 @@ button:disabled {
   box-shadow: var(--btn-glass-shadow-hover);
 }
 
+.pip-btn.active {
+  color: var(--accent-primary);
+  border-color: var(--btn-glass-border-active);
+  background: var(--btn-glass-hover);
+  box-shadow: var(--btn-glass-shadow-hover), 0 0 14px var(--btn-glass-glow);
+}
+
 .text-link {
   min-height: 30px;
   padding: 0 10px;

@@ -45,6 +45,13 @@ import {
   calculateEstimatedSessionDuration,
   getFocusSessionTotals,
 } from './lib/focusSession'
+import {
+  formatCompactDuration,
+  formatHmsDuration,
+  getMiniClockSnapshot,
+  type MiniClockActionKind,
+  type MiniClockInput,
+} from './lib/miniClock'
 
 export type AppFont = 'inter' | 'manrope' | 'space-grotesk' | 'jetbrains-mono'
 export type ClockFont = 'inter' | 'manrope' | 'space-grotesk' | 'jetbrains-mono'
@@ -65,11 +72,8 @@ const starterCategories: Category[] = [
 
 const STORE = 'chrono-v1'
 
-const fmt = (seconds: number) => {
-  const s = Math.max(0, Math.floor(seconds)); const h = Math.floor(s / 3600); const m = Math.floor((s % 3600) / 60); const sec = s % 60
-  return h > 0 ? `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}` : `${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`
-}
-const fmtHms = (seconds:number) => { const s=Math.max(0,Math.floor(seconds)); return `${String(Math.floor(s/3600)).padStart(2,'0')}:${String(Math.floor((s%3600)/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}` }
+const fmt = formatCompactDuration
+const fmtHms = formatHmsDuration
 const durationLabel = (seconds: number) => { const h=Math.floor(seconds/3600), m=Math.floor((seconds%3600)/60); return h ? `${h}h ${m}m` : `${m}m` }
 const dateKey = (t: number) => { const d=new Date(t); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}` }
 const prettyDate = (t: number) => new Date(t).toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'})
@@ -218,8 +222,29 @@ export default function App() {
   const [migrationDismissed,setMigrationDismissed] = useState(false)
   const [localModeOverride,setLocalModeOverride] = useState(false)
 
-  const pipRef = useRef<Window|null>(null)
-  const pipStateRef = useRef<{active:Active|null;elapsed:number}>({active,elapsed:0})
+  const [pipOpen, setPipOpen] = useState(false)
+  const pipRef = useRef<Window | null>(null)
+  const pipCleanupRef = useRef<(() => void) | null>(null)
+  const pipUpdateRef = useRef<(() => void) | null>(null)
+  const pipLastSyncTickRef = useRef<number>(0)
+  const pipSnapshotInputRef = useRef<MiniClockInput>({
+    clockMode,
+    active,
+    completedTimer,
+    activeFocus,
+    focusConfig,
+    timerInput,
+  })
+  const pipAppearanceRef = useRef<{
+    theme: 'light' | 'dark'
+    clockFont: ClockFont
+    clockStyle: ClockStyle
+  }>({
+    theme,
+    clockFont,
+    clockStyle,
+  })
+  const pipActionHandlerRef = useRef<(kind: MiniClockActionKind) => void>(() => {})
 
   // ── Cloud sync ─────────────────────────────────────────────────────────────
   const handleCloudData = useCallback((
@@ -394,7 +419,22 @@ export default function App() {
     return Math.max(0,remaining)
   },[active,now])
 
-  useEffect(()=>{ pipStateRef.current={active,elapsed} },[active,elapsed])
+  useEffect(() => {
+    pipSnapshotInputRef.current = {
+      clockMode,
+      active,
+      completedTimer,
+      activeFocus,
+      focusConfig,
+      timerInput,
+    }
+    pipAppearanceRef.current = {
+      theme,
+      clockFont,
+      clockStyle,
+    }
+    pipUpdateRef.current?.()
+  }, [clockMode, active, completedTimer, activeFocus, focusConfig, timerInput, theme, clockFont, clockStyle])
 
   const todayKey = getTrackingDateKey(now, dayStartHour);
   const todayRange = useMemo(() => {
@@ -603,6 +643,7 @@ export default function App() {
 
   const startFocus = () => {
     const timestamp = Date.now()
+    setCompletedTimer(null)
     const newSession = createFocusSession(focusConfig, selectedCategory, selectedSub)
     const running = startFocusSession(newSession, timestamp)
     setActiveFocus(running)
@@ -1000,37 +1041,350 @@ export default function App() {
     }
   }, [sidebarMode])
 
+  // Keep PiP action dispatcher synced with latest React callbacks & state
+  useEffect(() => {
+    pipActionHandlerRef.current = (kind: MiniClockActionKind) => {
+      switch (kind) {
+        case 'pause':
+          pause()
+          break
+        case 'resume':
+          resume()
+          break
+        case 'pause_focus':
+          pauseFocus()
+          break
+        case 'resume_focus':
+          if (activeFocus?.status === 'paused') {
+            resumeFocus()
+          } else {
+            setNow(Date.now())
+          }
+          break
+        case 'skip_break':
+          skipActiveBreak()
+          break
+        case 'reset_focus':
+          resetFocusToSetup()
+          break
+        case 'dismiss_overtime':
+          setCompletedTimer(null)
+          break
+        case 'start_focus':
+          startFocus()
+          break
+        case 'start_timer':
+          startTimer()
+          break
+        case 'start_stopwatch':
+          startStopwatch()
+          break
+      }
+    }
+  })
+
+  useEffect(() => {
+    return () => {
+      pipCleanupRef.current?.()
+      if (pipRef.current && !pipRef.current.closed) {
+        try { pipRef.current.close() } catch { /* ignore */ }
+      }
+    }
+  }, [])
+
   // ── Picture-in-Picture ─────────────────────────────────────────────────────
   const openPip = async () => {
-    if(!window.documentPictureInPicture) { alert('Floating mini-clock is not supported in this browser. Try the latest Chrome or Edge.'); return }
+    if (!window.documentPictureInPicture) {
+      alert('Floating mini-clock is not supported in this browser. Try the latest Chrome or Edge.')
+      return
+    }
+    if (pipRef.current && !pipRef.current.closed) {
+      try {
+        pipRef.current.close()
+      } catch { /* ignore */ }
+      return
+    }
+    let pip: Window
     try {
-      const pip=await window.documentPictureInPicture.requestWindow({width:260,height:150}); pipRef.current=pip
-      const bg = theme === 'dark' ? '#090B10' : '#EEF1F7'
-      const text = theme === 'dark' ? '#F5F7FC' : '#202536'
-      const accent = theme === 'dark' ? '#91AFFF' : '#557FEA'
-      pip.document.head.innerHTML=`<title>Timer</title><style>body{margin:0;background:${bg};color:${text};font:500 14px -apple-system,BlinkMacSystemFont,"SF Pro Display","DM Sans",system-ui,sans-serif;display:grid;place-items:center;height:100vh;-webkit-font-smoothing:antialiased}.wrap{text-align:center}.time{font:600 42px -apple-system,BlinkMacSystemFont,"SF Pro Display","DM Sans",system-ui,sans-serif;letter-spacing:-1.5px;margin:8px 0;color:${text}}.label{font-size:10px;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;color:${accent}}</style>`
-      const wrap=pip.document.createElement('div'); wrap.className='wrap'; wrap.innerHTML='<div class="label">TIME REMAINING</div><div class="time">00:00</div>'; pip.document.body.appendChild(wrap)
-      const update=()=>{
-        if(pip.closed) return;
-        const timeEl=pip.document.querySelector('.time');
-        const labelEl=pip.document.querySelector('.label');
-        const state=pipStateRef.current;
-        const comp=completedTimerRef.current;
-        if(state.active) {
-          if(timeEl) timeEl.textContent=fmt(state.elapsed);
-          if(labelEl) labelEl.textContent=state.active.mode==='timer'?'TIME REMAINING':'STOPWATCH';
-        } else if(comp) {
-          const ot = Math.max(0, Math.floor((Date.now() - comp.finishedAt)/1000));
-          const mins = Math.max(1, Math.round(comp.duration/60));
-          if(timeEl) timeEl.textContent=`-${fmt(ot)}`;
-          if(labelEl) labelEl.textContent=`${mins}M TIMER OVER`;
+      pip = await window.documentPictureInPicture.requestWindow({ width: 268, height: 168 })
+    } catch {
+      return
+    }
+    try {
+      pipCleanupRef.current?.()
+      pipRef.current = pip
+      setPipOpen(true)
+
+      const titleEl = pip.document.createElement('title')
+      titleEl.textContent = 'Chrono'
+      pip.document.head.replaceChildren(titleEl)
+
+      document.querySelectorAll('link[rel="stylesheet"][href*="fonts.googleapis.com"]').forEach((link) => {
+        const clone = pip.document.createElement('link')
+        clone.rel = 'stylesheet'
+        clone.href = (link as HTMLLinkElement).href
+        pip.document.head.appendChild(clone)
+      })
+
+      const styleEl = pip.document.createElement('style')
+      styleEl.textContent = `
+        :root { color-scheme: light dark; }
+        * { box-sizing: border-box; }
+        [hidden] { display: none !important; }
+        body {
+          margin: 0;
+          padding: 12px 14px;
+          min-height: 100vh;
+          display: grid;
+          place-items: center;
+          overflow: hidden;
+          -webkit-font-smoothing: antialiased;
+          font-family: 'Inter', -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+          transition: background-color 180ms ease, color 180ms ease;
+          --pip-bg: #EEF1F7;
+          --pip-text: #202536;
+          --pip-muted: #64708A;
+          --pip-accent: #557FEA;
+          --pip-break: #10B981;
+          --pip-paused: #D97706;
+          --pip-overdue: #EF4444;
+          --pip-btn-bg: rgba(255, 255, 255, 0.72);
+          --pip-btn-border: rgba(32, 37, 54, 0.12);
+          --pip-btn-hover: rgba(255, 255, 255, 0.94);
+          background: var(--pip-bg);
+          color: var(--pip-text);
+        }
+        body[data-theme="dark"] {
+          --pip-bg: #090B10;
+          --pip-text: #F5F7FC;
+          --pip-muted: #93A0B8;
+          --pip-accent: #91AFFF;
+          --pip-break: #34D399;
+          --pip-paused: #FBBF24;
+          --pip-overdue: #F87171;
+          --pip-btn-bg: rgba(255, 255, 255, 0.08);
+          --pip-btn-border: rgba(255, 255, 255, 0.14);
+          --pip-btn-hover: rgba(255, 255, 255, 0.16);
+        }
+        .wrap {
+          width: 100%;
+          text-align: center;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 3px;
+        }
+        .label {
+          font-size: 10px;
+          font-weight: 700;
+          letter-spacing: 1.7px;
+          text-transform: uppercase;
+          color: var(--pip-accent);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          max-width: 100%;
+        }
+        body[data-tone="break"] .label { color: var(--pip-break); }
+        body[data-tone="paused"] .label { color: var(--pip-paused); }
+        body[data-tone="overdue"] .label { color: var(--pip-overdue); }
+        body[data-tone="muted"] .label { opacity: 0.85; }
+        .time {
+          font-size: clamp(26px, 16vw, 40px);
+          line-height: 1.08;
+          font-weight: 600;
+          font-variant-numeric: tabular-nums;
+          font-feature-settings: "tnum" 1;
+          letter-spacing: -0.03em;
+          margin: 4px 0 2px;
+          color: var(--pip-text);
+          white-space: nowrap;
+        }
+        .time.compact-long {
+          font-size: clamp(24px, 13.5vw, 35px);
+        }
+        body[data-clock-font="inter"] .time { font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif; }
+        body[data-clock-font="manrope"] .time { font-family: 'Manrope', -apple-system, BlinkMacSystemFont, sans-serif; }
+        body[data-clock-font="space-grotesk"] .time { font-family: 'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif; }
+        body[data-clock-font="jetbrains-mono"] .time { font-family: 'JetBrains Mono', monospace; }
+        body[data-clock-style="clean"] .time { font-weight: 500; letter-spacing: -0.04em; }
+        body[data-clock-style="digital"] .time { font-weight: 600; letter-spacing: 0.04em; font-feature-settings: "tnum" 1, "zero" 1; }
+        body[data-clock-style="rounded"] .time { font-weight: 700; letter-spacing: -0.01em; }
+        body[data-theme="dark"][data-clock-style="digital"] .time { text-shadow: 0 0 22px rgba(145, 175, 255, 0.35); }
+        body[data-theme="dark"][data-tone="break"][data-clock-style="digital"] .time { text-shadow: 0 0 22px rgba(52, 211, 153, 0.3); }
+        .status {
+          font-size: 9px;
+          font-weight: 700;
+          letter-spacing: 1.6px;
+          text-transform: uppercase;
+          color: var(--pip-muted);
+          min-height: 12px;
+        }
+        body[data-tone="overdue"] .status { color: var(--pip-overdue); }
+        body[data-tone="break"] .status { color: var(--pip-break); opacity: 0.9; }
+        body[data-tone="paused"] .status { color: var(--pip-paused); }
+        .actions {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 6px;
+          margin-top: 6px;
+        }
+        .pip-action-btn {
+          appearance: none;
+          border: 1px solid var(--pip-btn-border);
+          background: var(--pip-btn-bg);
+          color: var(--pip-text);
+          font: 600 11px/1 inherit;
+          padding: 5px 11px;
+          border-radius: 999px;
+          cursor: pointer;
+          transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease;
+        }
+        .pip-action-btn:hover { background: var(--pip-btn-hover); }
+        .pip-action-btn:active { transform: scale(0.96); }
+      `
+      pip.document.head.appendChild(styleEl)
+
+      const wrap = pip.document.createElement('div')
+      wrap.className = 'wrap'
+
+      const labelEl = pip.document.createElement('div')
+      labelEl.className = 'label'
+
+      const timeEl = pip.document.createElement('div')
+      timeEl.className = 'time'
+
+      const statusEl = pip.document.createElement('div')
+      statusEl.className = 'status'
+
+      const actionsEl = pip.document.createElement('div')
+      actionsEl.className = 'actions'
+
+      const primaryBtn = pip.document.createElement('button')
+      primaryBtn.type = 'button'
+      primaryBtn.className = 'pip-action-btn'
+
+      const secondaryBtn = pip.document.createElement('button')
+      secondaryBtn.type = 'button'
+      secondaryBtn.className = 'pip-action-btn'
+
+      actionsEl.append(primaryBtn, secondaryBtn)
+      wrap.append(labelEl, timeEl, statusEl, actionsEl)
+      pip.document.body.replaceChildren(wrap)
+
+      let currentPrimaryKind: MiniClockActionKind | null = null
+      let currentSecondaryKind: MiniClockActionKind | null = null
+
+      primaryBtn.addEventListener('click', () => {
+        if (currentPrimaryKind) {
+          pipActionHandlerRef.current(currentPrimaryKind)
+        }
+      })
+      secondaryBtn.addEventListener('click', () => {
+        if (currentSecondaryKind) {
+          pipActionHandlerRef.current(currentSecondaryKind)
+        }
+      })
+
+      let cleanedUp = false
+      const timerHost = typeof pip.setInterval === 'function' ? pip : window
+      let intervalId = 0
+
+      const cleanup = () => {
+        if (cleanedUp) return
+        cleanedUp = true
+        timerHost.clearInterval(intervalId)
+        document.removeEventListener('visibilitychange', handleVisibility)
+        pip.removeEventListener('pagehide', cleanup)
+        if (pipRef.current === pip) {
+          pipRef.current = null
+        }
+        if (pipUpdateRef.current === update) {
+          pipUpdateRef.current = null
+        }
+        if (pipCleanupRef.current === cleanup) {
+          pipCleanupRef.current = null
+        }
+        setPipOpen(false)
+      }
+
+      const update = () => {
+        if (pip.closed) {
+          cleanup()
+          return
+        }
+        const nowMs = Date.now()
+        const snapshot = getMiniClockSnapshot(pipSnapshotInputRef.current, nowMs)
+        const appearance = pipAppearanceRef.current
+
+        if (pip.document.body.dataset.theme !== appearance.theme) {
+          pip.document.body.dataset.theme = appearance.theme
+        }
+        if (pip.document.body.dataset.clockFont !== appearance.clockFont) {
+          pip.document.body.dataset.clockFont = appearance.clockFont
+        }
+        if (pip.document.body.dataset.clockStyle !== appearance.clockStyle) {
+          pip.document.body.dataset.clockStyle = appearance.clockStyle
+        }
+        if (pip.document.body.dataset.tone !== snapshot.tone) {
+          pip.document.body.dataset.tone = snapshot.tone
+        }
+        if (pip.document.title !== snapshot.documentTitle) {
+          pip.document.title = snapshot.documentTitle
+        }
+        if (labelEl.textContent !== snapshot.label) {
+          labelEl.textContent = snapshot.label
+        }
+        if (timeEl.textContent !== snapshot.timeText) {
+          timeEl.textContent = snapshot.timeText
+        }
+        timeEl.classList.toggle('compact-long', snapshot.timeText.length >= 8)
+        if (statusEl.textContent !== snapshot.sublabel) {
+          statusEl.textContent = snapshot.sublabel
+        }
+
+        if (snapshot.primaryAction) {
+          currentPrimaryKind = snapshot.primaryAction.kind
+          primaryBtn.hidden = false
+          if (primaryBtn.textContent !== snapshot.primaryAction.label) {
+            primaryBtn.textContent = snapshot.primaryAction.label
+          }
         } else {
-          if(timeEl) timeEl.textContent='00:00';
-          if(labelEl) labelEl.textContent='CHRONO';
+          currentPrimaryKind = null
+          primaryBtn.hidden = true
+        }
+
+        if (snapshot.secondaryAction) {
+          currentSecondaryKind = snapshot.secondaryAction.kind
+          secondaryBtn.hidden = false
+          if (secondaryBtn.textContent !== snapshot.secondaryAction.label) {
+            secondaryBtn.textContent = snapshot.secondaryAction.label
+          }
+        } else {
+          currentSecondaryKind = null
+          secondaryBtn.hidden = true
+        }
+
+        actionsEl.hidden = !snapshot.primaryAction && !snapshot.secondaryAction
+
+        if (snapshot.needsStateSync && nowMs - pipLastSyncTickRef.current >= 250) {
+          pipLastSyncTickRef.current = nowMs
+          setNow(nowMs)
         }
       }
-      update(); const id=window.setInterval(()=>{ if(pip.closed){clearInterval(id);return} update() },250); pip.addEventListener('pagehide',()=>clearInterval(id))
-    } catch { /* user dismissed PiP */ }
+
+      const handleVisibility = () => update()
+      intervalId = timerHost.setInterval(update, 200)
+      pipUpdateRef.current = update
+      pipCleanupRef.current = cleanup
+      document.addEventListener('visibilitychange', handleVisibility)
+      pip.addEventListener('pagehide', cleanup)
+      update()
+    } catch (err) {
+      console.error('Failed to open or update floating mini-clock:', err)
+    }
   }
 
   // ── Manual session ─────────────────────────────────────────────────────────
@@ -1665,7 +2019,7 @@ export default function App() {
                       <CustomSelect value={selectedSub} onChange={setSelectedSub} placeholder="Optional" disabled={!currentCategory} options={(currentCategory?.subs||[]).map(s=>({value:s,label:s}))} onAdd={currentCategory?name=>handleAddSubcategory(currentCategory.id,name):undefined} addLabel="Add new subcategory"/>
                     </label>
                   </div>
-                  <LiquidGlass as="button" className="pip-btn embedded-pip-btn" onClick={openPip} radius={999} bevelDepth={8} scale={18} title="Floating mini-clock">
+                  <LiquidGlass as="button" className={`pip-btn embedded-pip-btn ${pipOpen ? 'active' : ''}`} onClick={openPip} aria-pressed={pipOpen} radius={999} bevelDepth={8} scale={18} title={pipOpen ? 'Close floating mini-clock' : 'Floating mini-clock'}>
                     <MoreHorizontal size={15}/> <span>Mini clock</span>
                   </LiquidGlass>
                 </div>

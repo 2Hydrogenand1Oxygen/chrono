@@ -39,6 +39,11 @@ import {
   type FocusSessionConfig,
   type FocusSessionState,
 } from '../src/lib/focusSession.ts'
+import {
+  formatCompactDuration,
+  formatHmsDuration,
+  getMiniClockSnapshot,
+} from '../src/lib/miniClock.ts'
 
 console.log('🧪 Starting Chrono automated test suite...\n')
 
@@ -1123,4 +1128,212 @@ console.log('🧪 Starting Chrono automated test suite...\n')
   console.log('  ✔ Focus sessions database migration & schema compatibility verified.\n')
 }
 
-console.log('🎉 All 17 test suites passed successfully!')
+// ── Test 18: Mini Clock (PiP) Snapshot Engine across Focus, Timer & Stopwatch ─
+{
+  console.log('▶ Test 18: Mini clock (PiP) snapshot engine across Focus, Timer & Stopwatch')
+
+  const focusCfg: FocusSessionConfig = {
+    preset: 'extended_focus',
+    focusDuration: 90 * 60,       // 5400s -> 01:30:00
+    shortBreakDuration: 15 * 60,  // 900s
+    longBreakDuration: 25 * 60,   // 1500s
+    totalCycles: 4,
+    longBreakEvery: 4,
+    autoStartNextPhase: true,
+    soundEnabled: true,
+  }
+
+  // Case 18A: Idle states follow selected clockMode
+  const idleFocus = getMiniClockSnapshot({
+    clockMode: 'focus',
+    active: null,
+    completedTimer: null,
+    activeFocus: null,
+    focusConfig: focusCfg,
+    timerInput: '25',
+  }, 1_000_000)
+  assert.equal(idleFocus.timeText, '01:30:00')
+  assert.equal(idleFocus.label, 'FOCUS · 4 CYCLES')
+  assert.equal(idleFocus.sublabel, 'READY TO FOCUS')
+  assert.equal(idleFocus.primaryAction?.kind, 'start_focus')
+
+  const idleTimer = getMiniClockSnapshot({
+    clockMode: 'timer',
+    active: null,
+    completedTimer: null,
+    activeFocus: null,
+    focusConfig: focusCfg,
+    timerInput: '25',
+  }, 1_000_000)
+  assert.equal(idleTimer.timeText, '25:00')
+  assert.equal(idleTimer.label, 'TIMER')
+  assert.equal(idleTimer.primaryAction?.kind, 'start_timer')
+
+  const idleStopwatch = getMiniClockSnapshot({
+    clockMode: 'stopwatch',
+    active: null,
+    completedTimer: null,
+    activeFocus: null,
+    focusConfig: focusCfg,
+    timerInput: '25',
+  }, 1_000_000)
+  assert.equal(idleStopwatch.timeText, '00:00:00')
+  assert.equal(idleStopwatch.label, 'STOPWATCH')
+
+  // Case 18B: Running 90-minute Focus Session in Cycle 2 (matches reported bug scenario)
+  const t0 = 1_700_000_000_000
+  let focusSession = startFocusSession(createFocusSession(focusCfg), t0)
+  // Advance to Cycle 2 Focus (90m focus + 15m short break = 105m = 6300s)
+  focusSession = advanceFocusSession(focusSession, t0 + 6300_000).session
+  assert.equal(focusSession.currentPhase, 'focus')
+  assert.equal(focusSession.currentCycle, 2)
+
+  // 16 seconds into Cycle 2 -> 01:29:44 remaining
+  const runningSnap = getMiniClockSnapshot({
+    clockMode: 'focus',
+    active: null,
+    completedTimer: null,
+    activeFocus: focusSession,
+    focusConfig: focusCfg,
+    timerInput: '25',
+  }, t0 + 6300_000 + 16_000)
+  assert.equal(runningSnap.timeText, '01:29:44', 'Must display live HH:MM:SS remaining time in Focus Session')
+  assert.equal(runningSnap.label, 'FOCUS · CYCLE 2/4')
+  assert.equal(runningSnap.sublabel, 'FOCUS IN PROGRESS')
+  assert.equal(runningSnap.tone, 'accent')
+  assert.equal(runningSnap.isRunning, true)
+  assert.equal(runningSnap.primaryAction?.kind, 'pause_focus')
+  assert.equal(runningSnap.secondaryAction, null)
+
+  // Case 18C: Paused Focus Session freezes remaining time across wall-clock advance
+  const pausedFocus = pauseFocusSession(focusSession, t0 + 6300_000 + 16_000)
+  const pausedSnap = getMiniClockSnapshot({
+    clockMode: 'focus',
+    active: null,
+    completedTimer: null,
+    activeFocus: pausedFocus,
+    focusConfig: focusCfg,
+    timerInput: '25',
+  }, t0 + 6300_000 + 300_000)
+  assert.equal(pausedSnap.timeText, '01:29:44', 'Paused focus mini clock must freeze at remaining time')
+  assert.equal(pausedSnap.sublabel, 'PAUSED')
+  assert.equal(pausedSnap.tone, 'paused')
+  assert.equal(pausedSnap.isRunning, false)
+  assert.equal(pausedSnap.primaryAction?.kind, 'resume_focus')
+  assert.equal(pausedSnap.primaryAction?.label, 'Resume')
+
+  // Case 18D: Phase boundary transition when main tab is throttled (autoStartNextPhase = true -> break)
+  const breakTransitionSnap = getMiniClockSnapshot({
+    clockMode: 'focus',
+    active: null,
+    completedTimer: null,
+    activeFocus: focusSession,
+    focusConfig: focusCfg,
+    timerInput: '25',
+  }, t0 + 6300_000 + 5400_000 + 5_000) // 5s into Cycle 2 Short Break
+  assert.equal(breakTransitionSnap.label, 'SHORT BREAK · CYCLE 2/4')
+  assert.equal(breakTransitionSnap.timeText, '14:55')
+  assert.equal(breakTransitionSnap.sublabel, 'BREAK TIME')
+  assert.equal(breakTransitionSnap.tone, 'break')
+  assert.equal(breakTransitionSnap.needsStateSync, true, 'Must signal React state sync across phase boundary')
+  assert.equal(breakTransitionSnap.secondaryAction?.kind, 'skip_break')
+
+  // Case 18E: Manual next phase (autoStartNextPhase = false) pauses cleanly at start of break
+  const manualConfig: FocusSessionConfig = { ...focusCfg, autoStartNextPhase: false }
+  const manualSession = startFocusSession(createFocusSession(manualConfig), t0)
+  const manualBoundarySnap = getMiniClockSnapshot({
+    clockMode: 'focus',
+    active: null,
+    completedTimer: null,
+    activeFocus: manualSession,
+    focusConfig: manualConfig,
+    timerInput: '25',
+  }, t0 + 5400_000 + 1_000)
+  assert.equal(manualBoundarySnap.label, 'SHORT BREAK · CYCLE 1/4')
+  assert.equal(manualBoundarySnap.timeText, '15:00')
+  assert.equal(manualBoundarySnap.sublabel, 'PAUSED')
+  assert.equal(manualBoundarySnap.tone, 'paused')
+  assert.equal(manualBoundarySnap.primaryAction?.kind, 'resume_focus')
+  assert.equal(manualBoundarySnap.primaryAction?.label, 'Start break')
+  assert.equal(manualBoundarySnap.needsStateSync, true)
+
+  // Case 18F: Long Break on final cycle
+  const longBreakSession = advanceFocusSession(
+    startFocusSession(createFocusSession(focusCfg), t0),
+    t0 + (4 * 5400 + 3 * 900) * 1000 + 10_000
+  ).session
+  const longBreakSnap = getMiniClockSnapshot({
+    clockMode: 'focus',
+    active: null,
+    completedTimer: null,
+    activeFocus: longBreakSession,
+    focusConfig: focusCfg,
+    timerInput: '25',
+  }, t0 + (4 * 5400 + 3 * 900) * 1000 + 10_000)
+  assert.equal(longBreakSnap.label, 'LONG BREAK · CYCLE 4/4')
+  assert.equal(longBreakSnap.timeText, '24:50')
+  assert.equal(longBreakSnap.tone, 'break')
+
+  // Case 18G: Completed Focus Session
+  const completedFocus = advanceFocusSession(longBreakSession, t0 + (4 * 5400 + 3 * 900 + 1500) * 1000).session
+  assert.equal(completedFocus.status, 'completed')
+  const completedFocusSnap = getMiniClockSnapshot({
+    clockMode: 'focus',
+    active: null,
+    completedTimer: null,
+    activeFocus: completedFocus,
+    focusConfig: focusCfg,
+    timerInput: '25',
+  }, t0 + 30_000_000)
+  assert.equal(completedFocusSnap.label, 'FOCUS COMPLETED')
+  assert.equal(completedFocusSnap.timeText, '00:00')
+  assert.equal(completedFocusSnap.sublabel, '4 OF 4 CYCLES')
+  assert.equal(completedFocusSnap.primaryAction?.kind, 'reset_focus')
+
+  // Case 18H: Stopwatch & Timer live timestamp computation + Overtime
+  const swSnap = getMiniClockSnapshot({
+    clockMode: 'stopwatch',
+    active: { mode: 'stopwatch', status: 'running', startedAt: t0, elapsed: 5, duration: 0 },
+    completedTimer: null,
+    activeFocus: null,
+    focusConfig: focusCfg,
+    timerInput: '25',
+  }, t0 + 65_000)
+  assert.equal(swSnap.timeText, '00:01:10')
+  assert.equal(swSnap.label, 'STOPWATCH')
+
+  const timerZeroSnap = getMiniClockSnapshot({
+    clockMode: 'timer',
+    active: { mode: 'timer', status: 'running', startedAt: t0, elapsed: 0, duration: 60 },
+    completedTimer: null,
+    activeFocus: null,
+    focusConfig: focusCfg,
+    timerInput: '1',
+  }, t0 + 60_500)
+  assert.equal(timerZeroSnap.timeText, '00:00')
+  assert.equal(timerZeroSnap.needsStateSync, true)
+
+  const overtimeSnap = getMiniClockSnapshot({
+    clockMode: 'timer',
+    active: null,
+    completedTimer: { duration: 1500, finishedAt: t0, sessionId: 's_1' },
+    activeFocus: null,
+    focusConfig: focusCfg,
+    timerInput: '25',
+  }, t0 + 42_000)
+  assert.equal(overtimeSnap.timeText, '-00:42')
+  assert.equal(overtimeSnap.label, '25M TIMER OVER')
+  assert.equal(overtimeSnap.tone, 'overdue')
+  assert.equal(overtimeSnap.primaryAction?.kind, 'dismiss_overtime')
+
+  // Case 18I: Formatting parity & App.tsx integration checks
+  assert.equal(formatCompactDuration(5384), '01:29:44')
+  assert.equal(formatHmsDuration(70), '00:01:10')
+  const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf-8')
+  assert.ok(appSource.includes('getMiniClockSnapshot'), 'App.tsx must use getMiniClockSnapshot')
+  assert.ok(!appSource.includes('pipStateRef'), 'Legacy active-only pipStateRef must be replaced')
+
+  console.log('  ✔ Mini clock (PiP) snapshot engine verified across all modes and transitions.\n')
+}
+
+console.log('🎉 All 18 test suites passed successfully!')
