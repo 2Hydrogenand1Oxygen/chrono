@@ -271,6 +271,16 @@ export default function App() {
   const pipActionHandlerRef = useRef<(kind: MiniClockActionKind) => void>(() => {})
 
   // ── Cloud sync ─────────────────────────────────────────────────────────────
+  const mountedPrefsRef = useRef(false)
+  const prevUserIdRef = useRef<string | undefined>(user?.id)
+  const prevPrefsRef = useRef<AppPreferences>({
+    theme,
+    dailyGoalHours: Math.max(1, Number(goal) || 4),
+    dayStartHour,
+    weekStartsOn,
+  })
+  const skipCloudPrefsRef = useRef<AppPreferences | null>(null)
+
   const handleCloudData = useCallback((
     cloudSessions: AppSession[],
     cloudCategories: AppCategory[],
@@ -278,22 +288,29 @@ export default function App() {
   ) => {
     // Safe merge: Never wipe local data if cloud returns empty on a fresh account
     setSessions(prev => {
-      if (cloudSessions.length === 0 && prev.length > 0) return prev
+      if (cloudSessions.length === 0 && prev.some(s => !s.cloudId)) return prev
       const cloudLocalIds = new Set(cloudSessions.map(s => s.id))
       const unsynced = prev.filter(s => !cloudLocalIds.has(s.id))
       return [...cloudSessions, ...unsynced] as Session[]
     })
 
     setCategories(prev => {
-      if (cloudCategories.length === 0 && prev.length > 0) return prev
+      if (cloudCategories.length === 0 && prev.some(c => !c.cloudId)) return prev
       const cloudLocalIds = new Set(cloudCategories.map(c => c.id))
       const unsynced = prev.filter(c => !cloudLocalIds.has(c.id))
       return [...cloudCategories, ...unsynced] as Category[]
     })
 
     if (prefs) {
-      setTheme(prefs.theme)
-      setGoal(String(prefs.dailyGoalHours))
+      const normalizedPrefs: AppPreferences = {
+        theme: prefs.theme,
+        dailyGoalHours: Math.max(1, Number(prefs.dailyGoalHours) || 4),
+        dayStartHour: typeof prefs.dayStartHour === 'number' ? prefs.dayStartHour : 0,
+        weekStartsOn: prefs.weekStartsOn === 'sunday' ? 'sunday' : 'monday',
+      }
+      skipCloudPrefsRef.current = normalizedPrefs
+      setTheme(normalizedPrefs.theme)
+      setGoal(String(normalizedPrefs.dailyGoalHours))
       if (typeof prefs.dayStartHour === 'number') {
         setDayStartHour(prefs.dayStartHour)
       }
@@ -307,6 +324,7 @@ export default function App() {
     status: syncStatus,
     errorMessage: syncError,
     lastSynced,
+    pendingCount: syncPendingCount,
     pushSession,
     pushCategory,
     pushCategoryDelete,
@@ -633,25 +651,38 @@ export default function App() {
     }
     const updated = [...categories, newCat]
     setCategories(updated)
-    if (user) pushCategory(newCat, updated.length - 1)
+    if (user) {
+      pushCategory(newCat, updated.length - 1).then(cloudId => {
+        if (cloudId) {
+          setCategories(prev => prev.map(c => (c.id === newCat.id && !c.cloudId ? { ...c, cloudId } : c)))
+        }
+      })
+    }
     return newId
   }
 
   const handleAddSubcategory = (catId: string, subName: string) => {
     const trimmed = subName.trim()
     if (!trimmed || !catId) return
-    setCategories(prev => {
-      const updated = prev.map(c => {
-        if (c.id !== catId) return c
-        if (c.subs.includes(trimmed)) return c
-        return { ...c, subs: [...c.subs, trimmed] }
+    const idx = categories.findIndex(c => c.id === catId)
+    const existingCat = idx >= 0 ? categories[idx] : undefined
+    const updatedCat = existingCat && !existingCat.subs.includes(trimmed)
+      ? { ...existingCat, subs: [...existingCat.subs, trimmed] }
+      : null
+
+    setCategories(prev => prev.map(c => {
+      if (c.id !== catId) return c
+      if (c.subs.includes(trimmed)) return c
+      return { ...c, subs: [...c.subs, trimmed] }
+    }))
+
+    if (user && updatedCat) {
+      pushCategory(updatedCat, idx).then(cloudId => {
+        if (cloudId) {
+          setCategories(prev => prev.map(c => (c.id === updatedCat.id && !c.cloudId ? { ...c, cloudId } : c)))
+        }
       })
-      if (user) {
-        const updatedCat = updated.find(c => c.id === catId)
-        if (updatedCat) pushCategory(updatedCat, updated.findIndex(c => c.id === catId))
-      }
-      return updated
-    })
+    }
     if (selectedCategory === catId) setSelectedSub(trimmed)
     if (manualCat === catId) setManualSub(trimmed)
   }
@@ -661,7 +692,13 @@ export default function App() {
     if(data.duration<1) return null
     const session: Session = {id:uid(),...data}
     setSessions(prev=>[session,...prev])
-    if (user) pushSession(session)
+    if (user) {
+      pushSession(session).then(cloudId => {
+        if (cloudId) {
+          setSessions(prev => prev.map(s => (s.id === session.id && !s.cloudId ? { ...s, cloudId } : s)))
+        }
+      })
+    }
     return session
   },[user, pushSession])
 
@@ -722,15 +759,53 @@ export default function App() {
   },[active, elapsed, completedTimer, activeFocus, now])
 
   // ── Preferences sync ───────────────────────────────────────────────────────
-  useEffect(()=>{
-    if(user) pushPreferences({
+  useEffect(() => {
+    const currentPrefs: AppPreferences = {
       theme,
-      dailyGoalHours: Math.max(1, Number(goal)||4),
+      dailyGoalHours: Math.max(1, Number(goal) || 4),
       dayStartHour,
       weekStartsOn,
-    })
+    }
+    const prefsMatch = (a: AppPreferences | null, b: AppPreferences) =>
+      Boolean(a) &&
+      a!.theme === b.theme &&
+      a!.dailyGoalHours === b.dailyGoalHours &&
+      a!.dayStartHour === b.dayStartHour &&
+      a!.weekStartsOn === b.weekStartsOn
+
+    if (!mountedPrefsRef.current) {
+      mountedPrefsRef.current = true
+      prevUserIdRef.current = user?.id
+      prevPrefsRef.current = currentPrefs
+      return
+    }
+
+    if (prevUserIdRef.current !== user?.id) {
+      prevUserIdRef.current = user?.id
+      prevPrefsRef.current = currentPrefs
+      return
+    }
+
+    if (skipCloudPrefsRef.current) {
+      const matched = prefsMatch(skipCloudPrefsRef.current, currentPrefs)
+      skipCloudPrefsRef.current = null
+      if (matched) {
+        prevPrefsRef.current = currentPrefs
+        return
+      }
+    }
+
+    if (!user) {
+      prevPrefsRef.current = currentPrefs
+      return
+    }
+
+    if (!prefsMatch(prevPrefsRef.current, currentPrefs)) {
+      prevPrefsRef.current = currentPrefs
+      pushPreferences(currentPrefs)
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  },[theme, goal, dayStartHour, weekStartsOn, user])
+  }, [theme, goal, dayStartHour, weekStartsOn, user])
 
   // ── Timer controls ─────────────────────────────────────────────────────────
   const startStopwatch = () => {
@@ -951,20 +1026,34 @@ export default function App() {
   }
 
   const savePending = () => {
-    if(pendingSessionId) {
+    if (pendingSessionId) {
+      const existing = sessions.find(s => s.id === pendingSessionId)
+      const updated: Session | null = existing
+        ? {
+            ...existing,
+            category: selectedCategory,
+            subcategory: selectedSub,
+            notes: pendingNotes.trim() || undefined,
+          }
+        : null
       setSessions(prev => prev.map(s => {
-        if(s.id === pendingSessionId) {
-          const updated = {
+        if (s.id === pendingSessionId) {
+          return {
             ...s,
             category: selectedCategory,
             subcategory: selectedSub,
-            notes: pendingNotes.trim() || undefined
+            notes: pendingNotes.trim() || undefined,
           }
-          if(user) pushSession(updated)
-          return updated
         }
         return s
       }))
+      if (user && updated) {
+        pushSession(updated).then(cloudId => {
+          if (cloudId) {
+            setSessions(prev => prev.map(s => (s.id === updated.id && !s.cloudId ? { ...s, cloudId } : s)))
+          }
+        })
+      }
     }
     closeAssignModal()
   }
@@ -1834,8 +1923,8 @@ export default function App() {
           <div className="top-actions">
             {user ? (
               <>
-                <SyncStatus status={syncStatus} errorMessage={syncError} lastSynced={lastSynced} />
-                <CloudIndicator status={syncStatus} />
+                <SyncStatus status={syncStatus} errorMessage={syncError} lastSynced={lastSynced} pendingCount={syncPendingCount} />
+                <CloudIndicator status={syncStatus} pendingCount={syncPendingCount} />
               </>
             ) : (
               <span className="sync-badge sync-offline" title="Local storage only — Supabase sign-in inactive">
@@ -2304,7 +2393,7 @@ export default function App() {
                     editable
                     onDelete={()=>{
                       setSessions(prev=>prev.filter(x=>x.id!==s.id));
-                      if(s.cloudId && user) pushSessionDelete(s.cloudId);
+                      if(user) pushSessionDelete(s.cloudId, s.id);
                     }}
                   />
                 ))
@@ -2458,7 +2547,7 @@ export default function App() {
                       <i style={{background:c.color}}/>
                       <b>{c.name}</b>
                       <span>{c.subs.length} subcategories</span>
-                      <LiquidGlass as="button" className="round-btn tiny" onClick={()=>{setCategories(prev=>prev.filter(x=>x.id!==c.id)); if(c.cloudId && user) pushCategoryDelete(c.cloudId)}} radius={10} bevelDepth={6} scale={14}>
+                      <LiquidGlass as="button" className="round-btn tiny" onClick={()=>{setCategories(prev=>prev.filter(x=>x.id!==c.id)); if(user) pushCategoryDelete(c.cloudId, c.id)}} radius={10} bevelDepth={6} scale={14}>
                         <Trash2 size={14}/>
                       </LiquidGlass>
                     </div>
@@ -2474,7 +2563,7 @@ export default function App() {
               <div className="setting-row">
                 <div>
                   <h3>Cloud synchronization</h3>
-                  <p>{user ? `Signed in as ${user.email}. Synchronized with Supabase.` : isConfigured ? 'Not signed in. Running in local mode.' : 'Supabase credentials not configured in .env.local.'}</p>
+                  <p>{user ? (syncStatus === 'offline' ? `Signed in as ${user.email}. Offline — changes are saved locally${syncPendingCount > 0 ? ` (${syncPendingCount} pending)` : ''} and will sync automatically when reconnected.` : `Signed in as ${user.email}. Synchronized with Supabase.`) : isConfigured ? 'Not signed in. Running in local mode.' : 'Supabase credentials not configured in .env.local.'}</p>
                 </div>
                 <div className="export-actions">
                   {user ? (

@@ -5,6 +5,7 @@
 
 import { supabase } from './supabase'
 import type { DbSession, DbCategory, DbUserPreferences } from './database.types'
+import { isNetworkError } from './offlineSync'
 
 // ── App-side types (mirror App.tsx) ─────────────────────────────────────────
 export type AppSession = {
@@ -67,6 +68,29 @@ function dbCategoryToApp(row: DbCategory): AppCategory {
   }
 }
 
+// ── Auth user helper ─────────────────────────────────────────────────────────
+
+/**
+ * Resolves the authenticated user ID without making an unnecessary network
+ * round-trip to /auth/v1/user (which throws null user when offline).
+ */
+async function getAuthenticatedUserId(fallbackUserId?: string): Promise<string> {
+  if (fallbackUserId) {
+    return fallbackUserId
+  }
+  const { data: sessionData, error: sessionError } = await supabase.auth.getSession()
+  const sessionUid = sessionData?.session?.user?.id
+  if (sessionUid) return sessionUid
+  if (sessionError && isNetworkError(sessionError)) {
+    throw sessionError
+  }
+
+  const { data: userData, error: userError } = await supabase.auth.getUser()
+  if (userError) throw userError
+  if (!userData.user) throw new Error('Not authenticated')
+  return userData.user.id
+}
+
 // ── Sessions ─────────────────────────────────────────────────────────────────
 
 // Schema capability flags (memoized to prevent schema cache errors on unmigrated databases)
@@ -75,16 +99,20 @@ let supportsFocusTrackingType: boolean | null = null
 
 /**
  * Probes the remote Supabase PostgreSQL schema once to check if 'parent_session_id' exists.
+ * Never caches false on transient network failures.
  */
 export async function checkParentSessionIdSupport(): Promise<boolean> {
   if (supportsParentSessionId !== null) return supportsParentSessionId
-  try {
-    const { error } = await supabase.from('sessions').select('parent_session_id').limit(1)
-    supportsParentSessionId = !error
-  } catch {
-    supportsParentSessionId = false
+  const { error } = await supabase.from('sessions').select('parent_session_id').limit(1)
+  if (!error) {
+    supportsParentSessionId = true
+    return true
   }
-  return supportsParentSessionId
+  if (isNetworkError(error)) {
+    throw error
+  }
+  supportsParentSessionId = false
+  return false
 }
 
 export async function fetchSessions(categories: AppCategory[]): Promise<AppSession[]> {
@@ -99,19 +127,39 @@ export async function fetchSessions(categories: AppCategory[]): Promise<AppSessi
 
 export async function saveSession(
   session: AppSession,
-  categories: AppCategory[]
+  categories: AppCategory[],
+  userId?: string,
+  options?: { updateIfExists?: boolean }
 ): Promise<string> {
   const cat = categories.find(c => c.id === session.category)
-  const { data: existing } = await supabase
+  const { data: existing, error: existingErr } = await supabase
     .from('sessions')
     .select('id')
     .eq('local_id', session.id)
     .maybeSingle()
 
-  if (existing) return existing.id as string
+  if (existingErr) throw existingErr
 
-  const authUser = (await supabase.auth.getUser()).data.user
-  if (!authUser) throw new Error('Not authenticated')
+  if (existing) {
+    if (options?.updateIfExists) {
+      const { error: updateErr } = await supabase
+        .from('sessions')
+        .update({
+          start_time: new Date(session.start).toISOString(),
+          end_time: new Date(session.end).toISOString(),
+          duration: session.duration,
+          category_id: cat?.cloudId ?? null,
+          subcategory: session.subcategory || null,
+          notes: session.notes ?? null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', existing.id as string)
+      if (updateErr) throw updateErr
+    }
+    return existing.id as string
+  }
+
+  const uid = await getAuthenticatedUserId(userId)
 
   // Proactively check if remote DB schema supports parent_session_id
   if (supportsParentSessionId === null) {
@@ -131,7 +179,7 @@ export async function saveSession(
 
     const payload: Record<string, any> = {
       id: crypto.randomUUID(),
-      user_id: authUser.id,
+      user_id: uid,
       local_id: session.id,
       start_time: new Date(session.start).toISOString(),
       end_time: new Date(session.end).toISOString(),
@@ -191,9 +239,16 @@ export async function saveSession(
   return (data as { id: string }).id
 }
 
-export async function deleteSession(cloudId: string): Promise<void> {
-  const { error } = await supabase.from('sessions').delete().eq('id', cloudId)
-  if (error) throw error
+export async function deleteSession(cloudId?: string, localId?: string): Promise<void> {
+  if (cloudId) {
+    const { error } = await supabase.from('sessions').delete().eq('id', cloudId)
+    if (error) throw error
+    return
+  }
+  if (localId) {
+    const { error } = await supabase.from('sessions').delete().eq('local_id', localId)
+    if (error) throw error
+  }
 }
 
 // ── Categories ───────────────────────────────────────────────────────────────
@@ -210,9 +265,10 @@ export async function fetchCategories(): Promise<AppCategory[]> {
 
 export async function upsertCategory(
   cat: AppCategory,
-  sortOrder: number
+  sortOrder: number,
+  userId?: string
 ): Promise<string> {
-  const uid = (await supabase.auth.getUser()).data.user!.id
+  const uid = await getAuthenticatedUserId(userId)
 
   if (cat.cloudId) {
     // Update existing
@@ -231,20 +287,23 @@ export async function upsertCategory(
   }
 
   // Check if already exists by local_id
-  const { data: existing } = await supabase
+  const { data: existing, error: existingErr } = await supabase
     .from('categories')
     .select('id')
     .eq('local_id', cat.id)
     .maybeSingle()
 
+  if (existingErr) throw existingErr
+
   if (existing) {
-    await supabase.from('categories').update({
+    const { error: updateErr } = await supabase.from('categories').update({
       name: cat.name,
       color: cat.color,
       subs: cat.subs,
       sort_order: sortOrder,
       updated_at: new Date().toISOString(),
     }).eq('id', existing.id as string)
+    if (updateErr) throw updateErr
     return existing.id as string
   }
 
@@ -266,9 +325,16 @@ export async function upsertCategory(
   return (data as { id: string }).id
 }
 
-export async function deleteCategory(cloudId: string): Promise<void> {
-  const { error } = await supabase.from('categories').delete().eq('id', cloudId)
-  if (error) throw error
+export async function deleteCategory(cloudId?: string, localId?: string): Promise<void> {
+  if (cloudId) {
+    const { error } = await supabase.from('categories').delete().eq('id', cloudId)
+    if (error) throw error
+    return
+  }
+  if (localId) {
+    const { error } = await supabase.from('categories').delete().eq('local_id', localId)
+    if (error) throw error
+  }
 }
 
 // ── User Preferences ─────────────────────────────────────────────────────────
@@ -290,8 +356,8 @@ export async function fetchPreferences(): Promise<AppPreferences | null> {
   }
 }
 
-export async function upsertPreferences(prefs: AppPreferences): Promise<void> {
-  const uid = (await supabase.auth.getUser()).data.user!.id
+export async function upsertPreferences(prefs: AppPreferences, userId?: string): Promise<void> {
+  const uid = await getAuthenticatedUserId(userId)
   const payload: Record<string, unknown> = {
     user_id: uid,
     theme: prefs.theme,
@@ -312,6 +378,7 @@ export async function upsertPreferences(prefs: AppPreferences): Promise<void> {
   )
 
   if (error) {
+    if (isNetworkError(error)) throw error
     // If remote schema has not yet added custom columns, fall back to core schema
     const fallback = {
       user_id: uid,

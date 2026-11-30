@@ -21,6 +21,7 @@ import {
 import { LiquidGlass } from './LiquidGlass'
 import { validateAuthenticEmail } from '../lib/emailValidation'
 import { supabaseUrl } from '../lib/supabase'
+import { isBrowserOnline, isNetworkError } from '../lib/offlineSync'
 
 type Mode = 'signin' | 'signup' | 'reset'
 
@@ -101,11 +102,20 @@ export function LoginScreen({
   const testConnection = async () => {
     setTesting(true)
     setTestResult(null)
+    if (!isBrowserOnline()) {
+      setTestResult('Your device is currently offline. Reconnect to the internet or continue in Local Mode below.')
+      setTesting(false)
+      return
+    }
     try {
       const res = await fetch(`${supabaseUrl}/auth/v1/health`, { method: 'GET' })
       setTestResult(`Connection successful (Supabase returned HTTP ${res.status})`)
     } catch (err: any) {
-      setTestResult(`Failed: ${err?.message || err}. An ad-blocker, browser extension, or firewall may be blocking supabase.co.`)
+      if (isNetworkError(err)) {
+        setTestResult('Unable to reach Supabase right now. Check your internet connection or any browser ad-blocker/firewall blocking supabase.co.')
+      } else {
+        setTestResult(`Failed: ${err?.message || err}. An ad-blocker, browser extension, or firewall may be blocking supabase.co.`)
+      }
     } finally {
       setTesting(false)
     }

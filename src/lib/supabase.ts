@@ -47,6 +47,9 @@ export const supabase = createClient<Database>(supabaseUrl, supabaseKey, {
     autoRefreshToken: true,
     detectSessionInUrl: true,
   },
+  db: {
+    retry: false,
+  },
 })
 
 export type SupabaseClient = typeof supabase

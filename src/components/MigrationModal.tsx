@@ -10,6 +10,7 @@ import { Check, CloudUpload, Database, Loader2, X } from 'lucide-react'
 import { LiquidGlass } from './LiquidGlass'
 import { migrateLocalToCloud, markMigrationDone, verifyMigration } from '../lib/migration'
 import type { LocalData, MigrationResult } from '../lib/migration'
+import { isBrowserOnline, isNetworkError } from '../lib/offlineSync'
 
 type Props = {
   localData: LocalData
@@ -25,10 +26,26 @@ export function MigrationModal({ localData, onDone, onSkip }: Props) {
   const [verificationOk, setVerificationOk] = useState(false)
 
   const startMigration = async () => {
+    if (!isBrowserOnline()) {
+      setResult({
+        sessionsImported: 0,
+        categoriesImported: 0,
+        sessionsFailed: localData.sessions.length,
+        categoriesFailed: localData.categories.length,
+        errors: ['You are currently offline. Please reconnect to the internet to import your data.'],
+      })
+      setPhase('error')
+      return
+    }
+
     setPhase('migrating')
     try {
       const res = await migrateLocalToCloud(localData)
-      setResult(res)
+      const sanitizedErrors = res.errors.map(e =>
+        isNetworkError(e) ? 'Network connection lost during import. Please retry when online.' : e
+      )
+      const normalizedRes = { ...res, errors: sanitizedErrors }
+      setResult(normalizedRes)
 
       // Verify counts
       const verification = await verifyMigration({
@@ -38,14 +55,17 @@ export function MigrationModal({ localData, onDone, onSkip }: Props) {
       setVerificationOk(verification.ok)
 
       if (verification.ok) markMigrationDone()
-      setPhase(res.errors.length > 0 ? 'error' : 'done')
+      setPhase(normalizedRes.errors.length > 0 ? 'error' : 'done')
     } catch (err) {
+      const msg = isNetworkError(err)
+        ? 'Offline or unable to reach Supabase. Your local data is safe — please retry when reconnected.'
+        : (err as Error).message
       setResult({
         sessionsImported: 0,
         categoriesImported: 0,
         sessionsFailed: localData.sessions.length,
         categoriesFailed: localData.categories.length,
-        errors: [(err as Error).message],
+        errors: [msg],
       })
       setPhase('error')
     }

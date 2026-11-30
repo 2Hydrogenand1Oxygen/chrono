@@ -16,8 +16,65 @@
 
 import { useEffect, useState, useCallback } from 'react'
 import type { User, Session, AuthChangeEvent } from '@supabase/supabase-js'
-import { supabase, isSupabaseConfigured } from '../lib/supabase'
+import { supabase, isSupabaseConfigured, supabaseUrl } from '../lib/supabase'
 import { validateAuthenticEmail } from '../lib/emailValidation'
+import { isBrowserOnline, isNetworkError } from '../lib/offlineSync'
+
+const CACHED_USER_KEY = 'chrono-auth-user-v1'
+
+function getSupabaseTokenStorageKey(): string | null {
+  try {
+    const host = new URL(supabaseUrl).hostname
+    const ref = host.split('.')[0]
+    return ref ? `sb-${ref}-auth-token` : null
+  } catch {
+    return null
+  }
+}
+
+function readCachedUser(): User | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(CACHED_USER_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as { user?: User } | null
+      if (parsed?.user?.id) return parsed.user
+    }
+    const sbKey = getSupabaseTokenStorageKey()
+    if (sbKey) {
+      const sbRaw = window.localStorage.getItem(sbKey)
+      if (sbRaw) {
+        const sbParsed = JSON.parse(sbRaw) as { user?: User } | null
+        if (sbParsed?.user?.id) return sbParsed.user
+      }
+    }
+  } catch {
+    // Ignore storage parse failures
+  }
+  return null
+}
+
+function writeCachedUser(user: User | null): void {
+  if (typeof window === 'undefined') return
+  try {
+    if (user?.id) {
+      window.localStorage.setItem(CACHED_USER_KEY, JSON.stringify({ user }))
+    } else {
+      window.localStorage.removeItem(CACHED_USER_KEY)
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearCachedUser(): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.removeItem(CACHED_USER_KEY)
+  } catch {
+    // Ignore
+  }
+}
 
 // ── Human-readable error mapping ─────────────────────────────────────────────
 
@@ -33,6 +90,8 @@ const AUTH_ERROR_MAP: Record<string, string> = {
   'For security purposes, you can only request this after': 'Please wait before requesting another reset email.',
   'Token has expired or is invalid': 'This link has expired. Please request a new one.',
   'Failed to fetch': 'Unable to connect to Supabase. Please check your internet connection or any browser ad-blockers blocking Supabase.',
+  'fetch failed': 'Unable to connect to Supabase. Please check your internet connection or any browser ad-blockers blocking Supabase.',
+  'Load failed': 'Unable to connect to Supabase. Please check your internet connection or any browser ad-blockers blocking Supabase.',
   'NetworkError': 'Network connection error. Please check your internet connection.',
   'popup_closed_by_user': 'Google sign-in was closed before completion. Please try again.',
   'access_denied': 'Access denied during Google sign-in.',
@@ -43,6 +102,9 @@ const AUTH_ERROR_MAP: Record<string, string> = {
 function humaniseError(raw: string): string {
   for (const [key, friendly] of Object.entries(AUTH_ERROR_MAP)) {
     if (raw.includes(key)) return friendly
+  }
+  if (isNetworkError(raw)) {
+    return 'Unable to connect to Supabase. Please check your internet connection or continue in Local Mode.'
   }
   // Capitalise and return as-is for unknown errors
   return raw.charAt(0).toUpperCase() + raw.slice(1)
@@ -85,26 +147,71 @@ export function useAuth(): AuthState & AuthActions {
       return
     }
 
-    // Restore session on mount (handles page refresh)
-    supabase.auth.getSession().then(({ data, error: sessionError }) => {
-      if (sessionError) {
-        // Session retrieval errors are non-fatal — the user just needs to sign in
-        console.warn('[useAuth] getSession error:', sessionError.message)
-      } else {
-        setSession(data.session)
-        setUser(data.session?.user ?? null)
+    let active = true
+    const cachedUser = readCachedUser()
+
+    const restoreSession = async () => {
+      try {
+        const { data, error: sessionError } = await supabase.auth.getSession()
+        if (!active) return
+        if (sessionError) {
+          console.warn('[useAuth] getSession error:', sessionError.message)
+          if (isNetworkError(sessionError) && cachedUser) {
+            setUser(prev => prev ?? cachedUser)
+          } else if (!isNetworkError(sessionError)) {
+            clearCachedUser()
+            setSession(null)
+            setUser(null)
+          }
+        } else {
+          setSession(data.session)
+          setUser(data.session?.user ?? null)
+          writeCachedUser(data.session?.user ?? null)
+        }
+      } catch (err) {
+        if (!active) return
+        console.warn('[useAuth] getSession threw:', err)
+        if (isNetworkError(err) && cachedUser) {
+          setUser(prev => prev ?? cachedUser)
+        }
+      } finally {
+        if (active) setLoading(false)
       }
+    }
+
+    if (!isBrowserOnline() && cachedUser) {
+      // Open immediately into offline mode without waiting on token refresh retries
+      setUser(cachedUser)
       setLoading(false)
-    }).catch(err => {
-      console.warn('[useAuth] getSession threw:', err)
-      setLoading(false)
-    })
+    } else {
+      restoreSession()
+    }
+
+    // Refresh/verify session automatically when reconnecting to the internet
+    const handleOnline = () => {
+      restoreSession()
+    }
+    window.addEventListener('online', handleOnline)
 
     // Subscribe to auth state changes (login, logout, token refresh, email confirm)
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
       (event: AuthChangeEvent, s: Session | null) => {
-        setSession(s)
-        setUser(s?.user ?? null)
+        if (event === 'SIGNED_OUT') {
+          clearCachedUser()
+          setSession(null)
+          setUser(null)
+          setLoading(false)
+          return
+        }
+
+        if (s?.user) {
+          writeCachedUser(s.user)
+          setSession(s)
+          setUser(s.user)
+        } else if (isBrowserOnline()) {
+          setSession(null)
+          setUser(null)
+        }
         setLoading(false)
 
         // Clear error/success banners when user successfully signs in
@@ -123,7 +230,11 @@ export function useAuth(): AuthState & AuthActions {
       }
     )
 
-    return () => subscription.unsubscribe()
+    return () => {
+      active = false
+      window.removeEventListener('online', handleOnline)
+      subscription.unsubscribe()
+    }
   }, [])
 
   // ── signIn ────────────────────────────────────────────────────────────────
@@ -131,6 +242,10 @@ export function useAuth(): AuthState & AuthActions {
   const signIn = useCallback(async (email: string, password: string) => {
     if (!isSupabaseConfigured) {
       setError('Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY to your .env.local file.')
+      return
+    }
+    if (!isBrowserOnline()) {
+      setError('You are currently offline. Check your internet connection or continue in Local Mode.')
       return
     }
     setLoading(true)
@@ -141,6 +256,7 @@ export function useAuth(): AuthState & AuthActions {
       if (err) {
         setError(humaniseError(err.message))
       } else if (data.session) {
+        writeCachedUser(data.session.user)
         setSession(data.session)
         setUser(data.session.user)
       }
@@ -156,6 +272,10 @@ export function useAuth(): AuthState & AuthActions {
   const signUp = useCallback(async (email: string, password: string) => {
     if (!isSupabaseConfigured) {
       setError('Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY to your .env.local file.')
+      return
+    }
+    if (!isBrowserOnline()) {
+      setError('You are currently offline. Check your internet connection or continue in Local Mode.')
       return
     }
 
@@ -175,6 +295,7 @@ export function useAuth(): AuthState & AuthActions {
         setError(humaniseError(err.message))
       } else if (data.session) {
         // Email confirmation is disabled in Supabase — user is immediately signed in
+        writeCachedUser(data.session.user)
         setSession(data.session)
         setUser(data.session.user)
       } else {
@@ -193,6 +314,10 @@ export function useAuth(): AuthState & AuthActions {
   const signInWithGoogle = useCallback(async () => {
     if (!isSupabaseConfigured) {
       setError('Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY to your .env.local file.')
+      return
+    }
+    if (!isBrowserOnline()) {
+      setError('You are currently offline. Check your internet connection or continue in Local Mode.')
       return
     }
     setLoading(true)
@@ -225,12 +350,27 @@ export function useAuth(): AuthState & AuthActions {
   const signOut = useCallback(async () => {
     if (!isSupabaseConfigured) return
     setLoading(true)
+    clearCachedUser()
     try {
-      await supabase.auth.signOut()
+      if (!isBrowserOnline()) {
+        await supabase.auth.signOut({ scope: 'local' })
+      } else {
+        const { error: err } = await supabase.auth.signOut()
+        if (err && isNetworkError(err)) {
+          await supabase.auth.signOut({ scope: 'local' })
+        }
+      }
       setSession(null)
       setUser(null)
     } catch (e) {
       console.warn('[useAuth] signOut error:', e)
+      try {
+        await supabase.auth.signOut({ scope: 'local' })
+      } catch {
+        // Ignore fallback cleanup errors
+      }
+      setSession(null)
+      setUser(null)
     } finally {
       setLoading(false)
     }
@@ -241,6 +381,10 @@ export function useAuth(): AuthState & AuthActions {
   const resetPassword = useCallback(async (email: string) => {
     if (!isSupabaseConfigured) {
       setError('Supabase is not configured.')
+      return
+    }
+    if (!isBrowserOnline()) {
+      setError('You are currently offline. Check your internet connection and try again.')
       return
     }
     setLoading(true)

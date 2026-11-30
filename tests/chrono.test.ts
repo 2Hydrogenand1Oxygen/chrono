@@ -57,6 +57,21 @@ import {
   syncInitialHistoryEntry,
   type HistoryLike,
 } from '../src/lib/navigation.ts'
+import {
+  clearSyncQueue,
+  createEmptySyncQueue,
+  enqueueCategoryDelete,
+  enqueueCategoryUpsert,
+  enqueuePreferencesUpsert,
+  enqueueSessionDelete,
+  enqueueSessionUpsert,
+  getPendingSyncCount,
+  isNetworkError,
+  readSyncQueue,
+  reconcileCloudWithPendingQueue,
+  writeSyncQueue,
+  type StorageLike,
+} from '../src/lib/offlineSync.ts'
 
 console.log('🧪 Starting Chrono automated test suite...\n')
 
@@ -1497,4 +1512,102 @@ console.log('🧪 Starting Chrono automated test suite...\n')
   console.log('  ✔ Clock-rooted browser back navigation & history planning verified.\n')
 }
 
-console.log('🎉 All 20 test suites passed successfully!')
+// ── Test 21: Offline Mode Detection, Persistent Queue & Reconnect Reconciliation
+{
+  console.log('▶ Test 21: Offline mode detection, persistent queue & reconnect reconciliation')
+
+  // 21A: Network error classification vs non-network errors
+  assert.equal(isNetworkError(new TypeError('Failed to fetch')), true, 'Chrome Failed to fetch TypeError must be classified as network error')
+  assert.equal(
+    isNetworkError({ message: 'TypeError: Failed to fetch', details: 'TypeError: Failed to fetch\n', hint: '', code: '' }),
+    true,
+    'PostgREST wrapped Failed to fetch error must be classified as network error'
+  )
+  assert.equal(isNetworkError(new TypeError('NetworkError when attempting to fetch resource.')), true, 'Firefox NetworkError must be classified as network error')
+  assert.equal(isNetworkError(new TypeError('Load failed')), true, 'Safari Load failed must be classified as network error')
+  assert.equal(isNetworkError({ name: 'AuthRetryableFetchError', message: 'Failed to fetch', status: 0 }), true, 'AuthRetryableFetchError status 0 must be network error')
+  assert.equal(isNetworkError(new TypeError("Cannot read properties of null (reading 'id')")), false, 'Null dereference TypeError must NOT be masked as network error')
+  assert.equal(isNetworkError({ message: 'Invalid login credentials', status: 400 }), false, 'HTTP 400 auth error must NOT be treated as offline')
+
+  // 21B: Persistent queue storage round-trip & coalescing
+  const mem = new Map<string, string>()
+  const storage: StorageLike = {
+    getItem: k => mem.get(k) ?? null,
+    setItem: (k, v) => { mem.set(k, v) },
+    removeItem: k => { mem.delete(k) },
+  }
+
+  let q = createEmptySyncQueue()
+  const cat1 = { id: 'cat_off_1', name: 'Offline Study', color: '#557FEA', subs: [] }
+  q = enqueueCategoryUpsert(q, cat1, 4, { attemptedCloud: false, now: 100 })
+  q = enqueueCategoryUpsert(q, { ...cat1, subs: ['Algorithms'] }, 4, { attemptedCloud: false, now: 200 })
+  assert.equal(Object.keys(q.categoryUpserts).length, 1, 'Repeated category upserts must coalesce by local id')
+  assert.deepEqual(q.categoryUpserts['cat_off_1'].category.subs, ['Algorithms'])
+
+  const sess1 = {
+    id: 'sess_off_1',
+    start: 1700000000000,
+    end: 1700001800000,
+    duration: 1800,
+    category: 'cat_off_1',
+    subcategory: 'Algorithms',
+    source: 'stopwatch' as const,
+  }
+  q = enqueueSessionUpsert(q, sess1, { attemptedCloud: false, now: 300 })
+  q = enqueueSessionUpsert(q, { ...sess1, notes: 'Added notes offline' }, { attemptedCloud: false, now: 400 })
+  assert.equal(Object.keys(q.sessionUpserts).length, 1, 'Repeated session upserts must coalesce by local id')
+  assert.equal(q.sessionUpserts['sess_off_1'].session.notes, 'Added notes offline')
+
+  // Purely offline create + delete cancels out without queuing a remote delete
+  q = enqueueSessionUpsert(q, { ...sess1, id: 'sess_temp' }, { attemptedCloud: false, now: 500 })
+  q = enqueueSessionDelete(q, 'sess_temp', undefined, 600)
+  assert.equal(q.sessionUpserts['sess_temp'], undefined)
+  assert.equal(q.sessionDeletes['sess_temp'], undefined, 'Deleting an unsynced offline-only session must not queue a remote delete')
+
+  // Deleting an already-synced cloud session queues a remote delete
+  q = enqueueSessionDelete(q, 'sess_cloud_1', 'uuid-cloud-1', 700)
+  assert.equal(q.sessionDeletes['sess_cloud_1']?.cloudId, 'uuid-cloud-1')
+
+  // Preferences queued offline
+  q = enqueuePreferencesUpsert(q, { theme: 'dark', dailyGoalHours: 6, dayStartHour: 4, weekStartsOn: 'sunday' })
+  assert.equal(getPendingSyncCount(q), 4, 'Should count 1 cat upsert + 1 session upsert + 1 session delete + 1 prefs')
+
+  writeSyncQueue('user-1', q, storage)
+  const loaded = readSyncQueue('user-1', storage)
+  assert.equal(getPendingSyncCount(loaded), 4, 'Queue must persist and reload cleanly from storage')
+  assert.equal(readSyncQueue('user-2', storage).preferences, null, 'Queue must be isolated per user id')
+
+  // 21C: Reconcile cloud data against un-flushed offline queue (no zombie resurrection, no overwritten edits)
+  const cloudSessions = [
+    { id: 'sess_cloud_1', cloudId: 'uuid-cloud-1', start: 1699990000000, end: 1699993600000, duration: 3600, category: '', subcategory: '', source: 'timer' as const },
+    { id: 'sess_cloud_2', cloudId: 'uuid-cloud-2', start: 1699980000000, end: 1699983600000, duration: 3600, category: '', subcategory: '', source: 'manual' as const },
+  ]
+  const cloudCats = [
+    { id: 'cat_cloud_1', cloudId: 'uuid-cat-1', name: 'Work', color: '#8174E8', subs: [] },
+  ]
+  const cloudPrefs = { theme: 'light' as const, dailyGoalHours: 4, dayStartHour: 0, weekStartsOn: 'monday' as const }
+
+  const reconciled = reconcileCloudWithPendingQueue(cloudSessions, cloudCats, cloudPrefs, loaded)
+  assert.equal(reconciled.sessions.some(s => s.id === 'sess_cloud_1'), false, 'Pending deleted cloud session must not resurrect')
+  assert.equal(reconciled.sessions.some(s => s.id === 'sess_cloud_2'), true)
+  assert.equal(reconciled.sessions.some(s => s.id === 'sess_off_1'), true, 'Pending offline session must be preserved')
+  assert.equal(reconciled.categories.some(c => c.id === 'cat_off_1'), true, 'Pending offline category must be preserved')
+  assert.equal(reconciled.prefs?.theme, 'dark', 'Pending offline preferences must override stale cloud preferences')
+
+  clearSyncQueue('user-1', storage)
+  assert.equal(getPendingSyncCount(readSyncQueue('user-1', storage)), 0)
+
+  // 21D: Deleting an offline category cancels its pending upsert cleanly
+  let qCat = createEmptySyncQueue()
+  qCat = enqueueCategoryUpsert(qCat, cat1, 2, { attemptedCloud: false, now: 10 })
+  qCat = enqueueCategoryDelete(qCat, 'cat_off_1', undefined, 20)
+  assert.equal(getPendingSyncCount(qCat), 0)
+
+  // 21E: db.ts must never use non-null assertion on getUser().data.user!.id
+  const dbSource = fs.readFileSync(path.resolve('src/lib/db.ts'), 'utf-8')
+  assert.equal(dbSource.includes('data.user!.id'), false, 'db.ts must not use unsafe user!.id dereference that throws TypeError offline')
+
+  console.log('  ✔ Offline mode detection, persistent queue & reconnect reconciliation verified.\n')
+}
+
+console.log('🎉 All 21 test suites passed successfully!')
