@@ -8,6 +8,7 @@ import {
   Settings, Sidebar, Sparkles, Sun, Target, Timer, Trash2, Type, Upload, X
 } from 'lucide-react'
 import { LiquidGlass } from './components/LiquidGlass'
+import { InsightsLineChart } from './components/InsightsLineChart'
 import { LoginScreen } from './components/LoginScreen'
 import { MigrationModal } from './components/MigrationModal'
 import { SyncStatus, CloudIndicator } from './components/SyncStatus'
@@ -52,6 +53,21 @@ import {
   type MiniClockActionKind,
   type MiniClockInput,
 } from './lib/miniClock'
+import {
+  buildInsights24hSeries,
+  formatHour12,
+  type InsightsSessionInput,
+} from './lib/insightsChart'
+import {
+  type AppPage,
+  PAGE_HASHES,
+  getInitialPageFromLocation,
+  isOAuthCallbackUrl,
+  isValidAppPage,
+  pageFromHash,
+  planPageHistoryTransition,
+  syncInitialHistoryEntry,
+} from './lib/navigation'
 
 export type AppFont = 'inter' | 'manrope' | 'space-grotesk' | 'jetbrains-mono'
 export type ClockFont = 'inter' | 'manrope' | 'space-grotesk' | 'jetbrains-mono'
@@ -61,7 +77,7 @@ export type SidebarMode = 'expanded' | 'compact' | 'hidden'
 type Category = AppCategory & { id: string; name: string; color: string; subs: string[] }
 type Session = AppSession & { id: string; start: number; end: number; duration: number; category: string; subcategory: string; source: 'stopwatch' | 'timer' | 'manual' | 'focus' | 'break'; notes?: string; parentSessionId?: string }
 type Active = { mode: 'stopwatch' | 'timer'; status: 'running' | 'paused'; startedAt: number | null; elapsed: number; duration: number; category: string; subcategory: string; notes?: string }
-type Page = 'clock' | 'analytics' | 'calendar' | 'history' | 'settings'
+type Page = AppPage
 
 const starterCategories: Category[] = [
   { id: 'college', name: 'College', color: '#557FEA', subs: ['Lectures', 'DSP', 'Machine Learning', 'Embedded Systems', 'Assignments', 'Exams'] },
@@ -191,7 +207,15 @@ export default function App() {
   const [immersiveControlsVisible, setImmersiveControlsVisible] = useState(true)
   const controlsVisibleRef = useRef(true)
   const inactivityTimerRef = useRef<number | null>(null)
-  const [page,setPage] = useState<Page>('clock')
+  const [page, setPage] = useState<Page>(() =>
+    typeof window !== 'undefined'
+      ? getInitialPageFromLocation(window.location.hash, window.location.search)
+      : 'clock'
+  )
+  const pageRef = useRef<Page>(page)
+  pageRef.current = page
+  const pendingBackRef = useRef(false)
+  const queuedAfterBackRef = useRef<Page | null>(null)
   const [now,setNow] = useState(Date.now())
   const [timerInput,setTimerInput] = useState('25')
   const [clockMode,setClockMode] = useState<'stopwatch'|'timer'|'focus'>(initial.activeFocus ? 'focus' : 'stopwatch')
@@ -490,6 +514,110 @@ export default function App() {
       .filter(s => getSessionDayOverlap(s, todayRange.start, todayRange.end) > 0)
       .sort((a, b) => b.start - a.start);
   }, [sessions, todayRange]);
+
+  const sessionsWithLive = useMemo<InsightsSessionInput[]>(() => {
+    const list: InsightsSessionInput[] = [...sessions]
+    if (active && active.status === 'running' && active.startedAt && now > active.startedAt) {
+      list.push({
+        start: active.startedAt,
+        end: now,
+        duration: Math.max(0, (now - active.startedAt) / 1000),
+        source: active.mode,
+        category: active.category,
+        subcategory: active.subcategory,
+        notes: active.notes,
+      })
+    }
+    if (
+      activeFocus &&
+      activeFocus.currentPhase === 'focus' &&
+      activeFocus.status === 'running' &&
+      activeFocus.phaseStartedAt &&
+      now > activeFocus.phaseStartedAt
+    ) {
+      list.push({
+        start: activeFocus.phaseStartedAt,
+        end: now,
+        duration: Math.max(0, (now - activeFocus.phaseStartedAt) / 1000),
+        source: 'focus',
+        category: selectedCategory,
+        subcategory: selectedSub,
+      })
+    }
+    return list
+  }, [sessions, active, activeFocus, now, selectedCategory, selectedSub])
+
+  // ── Clock-rooted Browser History / Back Button Navigation ──────────────────
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const baseUrl = window.location.pathname + window.location.search
+    syncInitialHistoryEntry(
+      window.history,
+      pageRef.current,
+      baseUrl,
+      window.location.hash,
+      window.location.search
+    )
+
+    const handlePopState = (e: PopStateEvent) => {
+      if (isOAuthCallbackUrl(window.location.hash, window.location.search)) return
+      const statePage = (e.state as { chronoPage?: unknown } | null)?.chronoPage
+      const target: Page = isValidAppPage(statePage)
+        ? statePage
+        : pageFromHash(window.location.hash)
+
+      if (pendingBackRef.current) {
+        pendingBackRef.current = false
+        const queued = queuedAfterBackRef.current
+        queuedAfterBackRef.current = null
+        if (queued && queued !== 'clock') {
+          const nextUrl = `${window.location.pathname + window.location.search}${PAGE_HASHES[queued]}`
+          window.history.pushState({ chronoPage: queued }, '', nextUrl)
+          setPage(queued)
+          setMobileNavOpen(false)
+          return
+        }
+      }
+
+      setPage(target)
+      setMobileNavOpen(false)
+    }
+
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [])
+
+  const navigateTo = useCallback((nextPage: Page) => {
+    setMobileNavOpen(false)
+    if (typeof window === 'undefined') {
+      setPage(nextPage)
+      return
+    }
+
+    if (pendingBackRef.current) {
+      queuedAfterBackRef.current = nextPage
+      setPage(nextPage)
+      return
+    }
+
+    const baseUrl = window.location.pathname + window.location.search
+    const historyPage = (window.history.state as { chronoPage?: unknown } | null)?.chronoPage
+    const plan = planPageHistoryTransition(pageRef.current, nextPage, historyPage, baseUrl)
+
+    if (plan.action === 'none') return
+    if (plan.action === 'push') {
+      window.history.pushState({ chronoPage: plan.page }, '', plan.url)
+      setPage(plan.page)
+    } else if (plan.action === 'replace') {
+      window.history.replaceState({ chronoPage: plan.page }, '', plan.url)
+      setPage(plan.page)
+    } else if (plan.action === 'back_to_clock') {
+      pendingBackRef.current = true
+      queuedAfterBackRef.current = null
+      setPage('clock')
+      window.history.back()
+    }
+  }, [])
   const currentCategory = categories.find(c=>c.id===selectedCategory)
 
   // ── Category management ────────────────────────────────────────────────────
@@ -1618,7 +1746,7 @@ export default function App() {
         <div className="nav-label">YOUR SPACE</div>
         <nav>
           {([['clock',Clock3,'Clock'],['analytics',BarChart3,'Insights'],['calendar',CalendarDays,'Calendar'],['history',History,'History'],['settings',Settings,'Settings']] as const).map(([id,Icon,label])=>(
-            <LiquidGlass as="button" key={id} className={`nav-item ${page===id?'active':''}`} onClick={()=>{setPage(id);setMobileNavOpen(false);}} title={label} radius={14} bevelDepth={8} scale={20}>
+            <LiquidGlass as="button" key={id} className={`nav-item ${page===id?'active':''}`} onClick={()=>navigateTo(id)} title={label} radius={14} bevelDepth={8} scale={20}>
               <Icon size={18}/>
               <span>{label}</span>
               {id==='clock'&&active&&<i className="nav-live"/>}
@@ -2067,14 +2195,14 @@ export default function App() {
                 <div className="panel activity-panel">
                   <div className="panel-heading">
                     <div><h3>Today's rhythm</h3><p>When your time happened</p></div>
-                    <LiquidGlass as="button" className="text-link" onClick={()=>setPage('analytics')} radius={8} bevelDepth={4} scale={12}>See insights <ChevronRight size={15}/></LiquidGlass>
+                    <LiquidGlass as="button" className="text-link" onClick={()=>navigateTo('analytics')} radius={8} bevelDepth={4} scale={12}>See insights <ChevronRight size={15}/></LiquidGlass>
                   </div>
-                  <HourlyChart sessions={sessions} now={now} dayStartHour={dayStartHour}/>
+                  <HourlyChart sessions={sessionsWithLive} categories={categories} now={now} dayStartHour={dayStartHour}/>
                 </div>
                 <div className="panel recent-panel">
                   <div className="panel-heading">
                     <div><h3>Recent sessions</h3><p>Your latest little wins</p></div>
-                    <LiquidGlass as="button" className="text-link" onClick={()=>setPage('history')} radius={8} bevelDepth={4} scale={12}>View all <ChevronRight size={15}/></LiquidGlass>
+                    <LiquidGlass as="button" className="text-link" onClick={()=>navigateTo('history')} radius={8} bevelDepth={4} scale={12}>View all <ChevronRight size={15}/></LiquidGlass>
                   </div>
                   {todaySessions.length===0?<Empty text="No sessions yet. Start whenever you are ready."/>:todaySessions.slice(0,4).map(s=><SessionRow key={s.id} session={s} categories={categories}/>)}
                 </div>
@@ -2092,8 +2220,18 @@ export default function App() {
               <Stat label="All time" value={durationLabel(allTime)} note={`${sessions.length} sessions`}/>
             </div>
             <div className="panel chart-panel">
-              <div className="panel-heading"><div><h3>When do you spend your time?</h3><p>Hours of the day · all recorded sessions</p></div></div>
-              <HourlyChart sessions={sessions} now={now} dayStartHour={dayStartHour} large/>
+              <div className="panel-heading">
+                <div>
+                  <h3>When do you spend your time?</h3>
+                  <p>24-hour rhythm · day starts at {formatHour12(dayStartHour)}</p>
+                </div>
+              </div>
+              <InsightsLineChart
+                sessions={sessionsWithLive}
+                categories={categories}
+                now={now}
+                dayStartHour={dayStartHour}
+              />
             </div>
             <div className="panel category-panel">
               <div className="panel-heading"><div><h3>Today's categories</h3><p>How your day is divided</p></div></div>
@@ -2805,55 +2943,58 @@ const SessionRow = memo(function SessionRow({session,categories,editable=false,o
   )
 })
 
-const HourlyChart = memo(function HourlyChart({sessions,now,dayStartHour=0,large=false}:{sessions:Session[];now:number;dayStartHour?:number;large?:boolean}){
+const HourlyChart = memo(function HourlyChart({
+  sessions,
+  categories = [],
+  now,
+  dayStartHour = 0,
+}: {
+  sessions: InsightsSessionInput[]
+  categories?: Category[]
+  now: number
+  dayStartHour?: number
+}) {
   const bars = useMemo(() => {
-    const bins = new Array(16).fill(0);
-    const range = getDayBoundaryRange(getTrackingDate(now, dayStartHour), dayStartHour);
-    const studySessions = sessions.filter(s => !isSessionBreak(s));
+    const series = buildInsights24hSeries({
+      sessions,
+      categories,
+      now,
+      dayStartHour,
+      range: 'today',
+    })
+    return series.hourTotals.map((total, hour) => ({ hour, total }))
+  }, [sessions, categories, now, dayStartHour])
 
-    for (let i = 0; i < studySessions.length; i++) {
-      const s = studySessions[i];
-      const match = large || (getSessionDayOverlap(s, range.start, range.end) > 0);
-      if (match) {
-        const d = new Date(s.start);
-        const h = d.getHours();
-        if (h >= 6 && h <= 21) {
-          bins[h - 6] += large ? s.duration : getSessionDayOverlap(s, range.start, range.end);
-        }
-      }
-    }
-    return bins.map((total, i) => ({ hour: i + 6, total }));
-  }, [sessions, now, dayStartHour, large]);
-
-  const max = Math.max(1, ...bars.map(b => b.total));
+  const max = Math.max(1, ...bars.map(b => b.total))
   return (
-    <div className={`hour-chart ${large ? 'large' : ''}`}>
-      <div className="bars">
+    <div className="hour-chart">
+      <div className="bars bars-24">
         {bars.map(b => {
-          const hourLabel = b.hour % 12 || 12;
-          const ampm = b.hour < 12 ? 'AM' : 'PM';
-          const shortAmpm = b.hour < 12 ? 'a' : 'p';
-          const label = b.hour % 3 === 0 ? (large ? `${hourLabel} ${ampm}` : `${hourLabel}${shortAmpm}`) : '\u00A0';
+          const hourLabel = b.hour % 12 || 12
+          const ampm = b.hour < 12 ? 'AM' : 'PM'
+          const shortAmpm = b.hour < 12 ? 'a' : 'p'
+          const isDayStart = b.hour === ((dayStartHour % 24) + 24) % 24
+          const label = b.hour % 6 === 0 ? `${hourLabel}${shortAmpm}` : '\u00A0'
           return (
-            <div className="bar-column" key={b.hour}>
+            <div className={`bar-column ${isDayStart ? 'is-day-start' : ''}`} key={b.hour}>
               <div className="bar-wrap">
                 <div
                   className="bar"
-                  style={{height:`${b.total ? Math.max(5, b.total / max * 100) : 2}%`, opacity: b.total ? 1 : .22}}
-                  title={`${hourLabel}:00 ${ampm} · ${durationLabel(b.total)}`}
+                  style={{ height: `${b.total ? Math.max(5, (b.total / max) * 100) : 2}%`, opacity: b.total ? 1 : 0.22 }}
+                  title={`${hourLabel}:00 ${ampm}${isDayStart ? ' (Day starts)' : ''} · ${durationLabel(b.total)}`}
                 />
               </div>
               <span>{label}</span>
             </div>
-          );
+          )
         })}
       </div>
       <div className="chart-caption">
-        <span><i/> Tracked time</span>
-        <span>6 AM — 9 PM</span>
+        <span><i /> Tracked today</span>
+        <span>24h · Day starts {formatHour12(dayStartHour, true)}</span>
       </div>
     </div>
-  );
+  )
 })
 
 const CalendarGrid = memo(function CalendarGrid({

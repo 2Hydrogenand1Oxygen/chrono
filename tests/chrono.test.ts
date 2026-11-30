@@ -44,6 +44,19 @@ import {
   formatHmsDuration,
   getMiniClockSnapshot,
 } from '../src/lib/miniClock.ts'
+import {
+  buildInsights24hSeries,
+  buildMonotoneSplinePaths,
+  smoothCircularSeries,
+  SLOTS_PER_DAY,
+} from '../src/lib/insightsChart.ts'
+import {
+  getInitialPageFromLocation,
+  pageFromHash,
+  planPageHistoryTransition,
+  syncInitialHistoryEntry,
+  type HistoryLike,
+} from '../src/lib/navigation.ts'
 
 console.log('🧪 Starting Chrono automated test suite...\n')
 
@@ -1336,4 +1349,152 @@ console.log('🧪 Starting Chrono automated test suite...\n')
   console.log('  ✔ Mini clock (PiP) snapshot engine verified across all modes and transitions.\n')
 }
 
-console.log('🎉 All 18 test suites passed successfully!')
+// ── Test 19: 24-Hour Insights Chart Aggregation, Day Start & Monotone Spline ─
+{
+  console.log('▶ Test 19: 24-hour Insights chart aggregation, day start marker & monotone spline')
+
+  const baseDate = new Date(2026, 10, 29, 0, 0, 0, 0) // Nov 29, 2026
+  const y = baseDate.getFullYear()
+  const m = baseDate.getMonth()
+  const d = baseDate.getDate()
+
+  // Session 1: Late night study crossing midnight 23:15 (Nov 29) -> 01:45 (Nov 30) = 2.5h = 9000s
+  const s1Start = new Date(y, m, d, 23, 15, 0, 0).getTime()
+  const s1End = new Date(y, m, d + 1, 1, 45, 0, 0).getTime()
+
+  // Session 2: Afternoon session with pause exclusion: 14:00 -> 15:00 wall (3600s) with 1800s active duration
+  const s2Start = new Date(y, m, d + 1, 14, 0, 0, 0).getTime()
+  const s2End = new Date(y, m, d + 1, 15, 0, 0, 0).getTime()
+
+  // Session 3: Break session that must be excluded from study chart
+  const s3Start = new Date(y, m, d + 1, 15, 0, 0, 0).getTime()
+  const s3End = new Date(y, m, d + 1, 15, 30, 0, 0).getTime()
+
+  const nowTs = new Date(y, m, d + 1, 16, 0, 0, 0).getTime() // Nov 30 at 4:00 PM
+
+  const sessions = [
+    { start: s1Start, end: s1End, duration: 9000, source: 'stopwatch', category: 'college' },
+    { start: s2Start, end: s2End, duration: 1800, source: 'timer', category: 'work' },
+    { start: s3Start, end: s3End, duration: 1800, source: 'break', category: 'break' },
+  ]
+  const categories = [
+    { id: 'college', name: 'College' },
+    { id: 'work', name: 'Work' },
+    { id: 'break', name: 'Break' },
+  ]
+
+  // With dayStartHour = 4 (4:00 AM), Nov 29 23:15 -> Nov 30 01:45 falls in Nov 29's tracking day,
+  // while Nov 30 14:00 -> 15:00 falls in Nov 30's tracking day ("today").
+  const allSeries = buildInsights24hSeries({
+    sessions,
+    categories,
+    now: nowTs,
+    dayStartHour: 4,
+    range: 'all',
+  })
+  assert.equal(allSeries.slots.length, SLOTS_PER_DAY)
+  assert.equal(Math.round(allSeries.totalSeconds), 10800, 'All-time study total must exclude breaks and scale pauses')
+  assert.equal(Math.round(allSeries.hourTotals[23]), 2700, 'Hour 23 (11 PM) gets 45m = 2700s')
+  assert.equal(Math.round(allSeries.hourTotals[0]), 3600, 'Hour 0 (12 AM) gets 60m = 3600s')
+  assert.equal(Math.round(allSeries.hourTotals[1]), 2700, 'Hour 1 (1 AM) gets 45m = 2700s')
+  assert.equal(Math.round(allSeries.hourTotals[14]), 1800, 'Hour 14 (2 PM) gets scaled 30m = 1800s')
+  assert.equal(Math.round(allSeries.hourTotals[15]), 0, 'Break hour 15 must remain 0')
+  assert.equal(allSeries.dayStartHour, 4)
+  assert.equal(allSeries.dayStartSlotFraction, 4 / 24)
+  assert.equal(allSeries.peakHour, 0, 'Midnight hour 0 has highest total (3600s)')
+
+  const todaySeries = buildInsights24hSeries({
+    sessions,
+    categories,
+    now: nowTs,
+    dayStartHour: 4,
+    range: 'today',
+  })
+  assert.equal(Math.round(todaySeries.totalSeconds), 1800, 'Today (starting 4 AM) includes only 2 PM session')
+  assert.equal(Math.round(todaySeries.hourTotals[0]), 0, 'Pre-4AM session belongs to previous tracking day')
+
+  // Verify monotone spline does not overshoot below baseline or above topY
+  const topY = 20
+  const baselineY = 180
+  const testPoints = [
+    { x: 0, y: baselineY },
+    { x: 50, y: baselineY },
+    { x: 100, y: 30 },
+    { x: 150, y: 30 },
+    { x: 200, y: baselineY },
+    { x: 250, y: baselineY },
+  ]
+  const { linePath, areaPath } = buildMonotoneSplinePaths(testPoints, topY, baselineY)
+  assert.ok(linePath.startsWith('M 0.00 180.00'), 'Line path must start at first point')
+  assert.ok(areaPath.endsWith('Z'), 'Area path must be closed for dot-matrix clipping')
+  const yValues = Array.from(linePath.matchAll(/(-?\d+\.\d+)\s+(-?\d+\.\d+)/g)).map(m => Number(m[2]))
+  assert.ok(yValues.every(yVal => yVal >= topY && yVal <= baselineY), 'Spline control points must stay within [topY, baselineY]')
+
+  // Verify circular Gaussian smoothing preserves total energy and wraps around midnight
+  const rawSteps = new Array(96).fill(0)
+  rawSteps[0] = 900
+  rawSteps[1] = 900
+  rawSteps[95] = 900
+  const smoothed = smoothCircularSeries(rawSteps, 2.35)
+  const rawSum = rawSteps.reduce((a, b) => a + b, 0)
+  const smoothSum = smoothed.reduce((a, b) => a + b, 0)
+  assert.ok(Math.abs(rawSum - smoothSum) < 0.01, 'Circular smoothing must preserve total area')
+  assert.ok(smoothed[0] > smoothed[2] && smoothed[94] > smoothed[92], 'Must taper smoothly around midnight wrap')
+  assert.ok(smoothCircularSeries(new Array(96).fill(0)).every(v => v === 0), 'Zero input must stay zero')
+
+  console.log('  ✔ 24-hour Insights chart aggregation, day start boundary & monotone spline verified.\n')
+}
+
+// ── Test 20: Clock-Rooted Browser Back Navigation & History Planning ─────────
+{
+  console.log('▶ Test 20: Clock-rooted browser back navigation & history planning')
+
+  // Leaving Clock pushes a new entry so Back goes to Clock
+  const toInsights = planPageHistoryTransition('clock', 'analytics', 'clock', '/')
+  assert.deepEqual(toInsights, { action: 'push', page: 'analytics', url: '/#insights' })
+
+  // Switching between non-Clock pages replaces so Back from ANY non-Clock page goes straight to Clock
+  const insightsToSettings = planPageHistoryTransition('analytics', 'settings', 'analytics', '/')
+  assert.deepEqual(insightsToSettings, { action: 'replace', page: 'settings', url: '/#settings' })
+
+  // Navigating back to Clock via UI pops history cleanly when top entry is non-Clock
+  const settingsToClock = planPageHistoryTransition('settings', 'clock', 'settings', '/')
+  assert.deepEqual(settingsToClock, { action: 'back_to_clock' })
+
+  // Same-page click is a no-op
+  assert.deepEqual(planPageHistoryTransition('calendar', 'calendar', 'calendar', '/'), { action: 'none' })
+
+  // Hash & OAuth URL parsing
+  assert.equal(pageFromHash('#insights'), 'analytics')
+  assert.equal(pageFromHash('#settings'), 'settings')
+  assert.equal(pageFromHash('#calendar'), 'calendar')
+  assert.equal(pageFromHash('#history'), 'history')
+  assert.equal(pageFromHash(''), 'clock')
+  assert.equal(getInitialPageFromLocation('#access_token=abc', ''), 'clock', 'Must not hijack OAuth hash')
+  assert.equal(getInitialPageFromLocation('#insights', ''), 'analytics')
+
+  // Deep-link sync seeds 'clock' underneath non-clock page so Back returns to Clock
+  const ops: Array<{ type: string; state: unknown; url?: string | URL | null }> = []
+  const fakeHistory: HistoryLike = {
+    state: null,
+    replaceState(data, _unused, url) {
+      this.state = data
+      ops.push({ type: 'replace', state: data, url })
+    },
+    pushState(data, _unused, url) {
+      this.state = data
+      ops.push({ type: 'push', state: data, url })
+    },
+    back() {
+      ops.push({ type: 'back', state: this.state })
+    },
+  }
+  syncInitialHistoryEntry(fakeHistory, 'analytics', '/', '#insights', '')
+  assert.equal(ops.length, 2)
+  assert.deepEqual(ops[0], { type: 'replace', state: { chronoPage: 'clock' }, url: '/' })
+  assert.deepEqual(ops[1], { type: 'push', state: { chronoPage: 'analytics' }, url: '/#insights' })
+
+  console.log('  ✔ Clock-rooted browser back navigation & history planning verified.\n')
+}
+
+console.log('🎉 All 20 test suites passed successfully!')
