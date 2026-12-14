@@ -194,7 +194,7 @@ function getFocusSnapshot(
     primaryAction: isPaused
       ? { kind: 'resume_focus', label: resumeLabel }
       : { kind: 'pause_focus', label: 'Pause' },
-    secondaryAction: isBreak ? { kind: 'skip_break', label: 'Skip break' } : null,
+    secondaryAction: isBreak ? { kind: 'skip_break', label: 'End Break Now' } : null,
   }
 }
 

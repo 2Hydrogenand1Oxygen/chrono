@@ -1,11 +1,11 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  ArrowUpRight, BarChart3, CalendarDays, Check, ChevronDown,
-  ChevronLeft, ChevronRight, Clock3, Cloud, CloudOff, Download, FastForward, History,
+  ArrowUpRight, BarChart3, Bell, CalendarDays, Check, ChevronDown,
+  ChevronLeft, ChevronRight, Clock3, Cloud, CloudOff, Coffee, Download, FastForward, History,
   LogIn, LogOut, Maximize2, Menu, Minimize2, Moon, MoreHorizontal, PanelLeft,
   PanelLeftClose, PanelLeftOpen, Pause, Play, Plus, RotateCcw,
-  Settings, Sidebar, Sparkles, Sun, Target, Timer, Trash2, Type, Upload, X
+  Settings, Sidebar, Sparkles, Sun, Target, Timer, Trash2, Type, Upload, Volume2, X
 } from 'lucide-react'
 import { LiquidGlass } from './components/LiquidGlass'
 import { InsightsLineChart } from './components/InsightsLineChart'
@@ -33,6 +33,10 @@ import {
   type FocusSessionStatus,
   type FocusSessionConfig,
   type FocusSessionState,
+  type FocusIntervalRecord,
+  type FocusIntervalMetadata,
+  type CountdownTimerState,
+  type UnusedFocusResolutionAction,
   DEFAULT_FOCUS_CONFIG,
   FOCUS_PRESETS,
   createFocusSession,
@@ -42,10 +46,41 @@ import {
   skipBreak,
   endFocusSession,
   advanceFocusSession,
+  extendActiveFocusPhase,
+  extendActiveCountdownTimer,
+  takeBreakNow,
+  resolvePendingAllocation,
+  markPhaseReminderFired,
+  getNextPhaseInfo,
+  getRemainingFocusCycles,
+  computeUnusedTimeAllocation,
+  validateExtensionMinutes,
+  normalizeFocusSessionState,
+  buildIntervalMetadata,
+  buildTimerExtensionMetadata,
   getPhaseRemainingTime,
   calculateEstimatedSessionDuration,
   getFocusSessionTotals,
+  getFocusSessionAccounting,
 } from './lib/focusSession'
+import {
+  type FocusPreferences,
+  type UnusedFocusTimePolicy,
+  DEFAULT_FOCUS_PREFERENCES,
+  EXTENSION_THRESHOLD_PRESETS,
+  normalizeFocusPreferences,
+  areFocusPreferencesEqual,
+  validateExtensionThresholdMinutes,
+  validateReminderMinutes,
+  evaluatePhaseReminder,
+} from './lib/focusReminders'
+import {
+  REMINDER_SOUND_OPTIONS,
+  type ReminderSoundId,
+  installAudioGestureListeners,
+  markAudioUserInteraction,
+  playChronoSound,
+} from './lib/soundEffects'
 import {
   formatCompactDuration,
   formatHmsDuration,
@@ -75,9 +110,10 @@ export type ClockStyle = 'clean' | 'digital' | 'rounded'
 export type SidebarMode = 'expanded' | 'compact' | 'hidden'
 
 type Category = AppCategory & { id: string; name: string; color: string; subs: string[] }
-type Session = AppSession & { id: string; start: number; end: number; duration: number; category: string; subcategory: string; source: 'stopwatch' | 'timer' | 'manual' | 'focus' | 'break'; notes?: string; parentSessionId?: string }
-type Active = { mode: 'stopwatch' | 'timer'; status: 'running' | 'paused'; startedAt: number | null; elapsed: number; duration: number; category: string; subcategory: string; notes?: string }
+type Session = AppSession & { id: string; start: number; end: number; duration: number; category: string; subcategory: string; source: 'stopwatch' | 'timer' | 'manual' | 'focus' | 'break'; notes?: string; parentSessionId?: string; focusMetadata?: FocusIntervalMetadata }
+type Active = CountdownTimerState
 type Page = AppPage
+type ChronoToast = { id: string; title: string; message: string; tone: 'focus' | 'break' | 'info' | 'warning' }
 
 const starterCategories: Category[] = [
   { id: 'college', name: 'College', color: '#557FEA', subs: ['Lectures', 'DSP', 'Machine Learning', 'Embedded Systems', 'Assignments', 'Exams'] },
@@ -87,6 +123,7 @@ const starterCategories: Category[] = [
 ]
 
 const STORE = 'chrono-v1'
+const RELEASE_SUMMARY_KEY = 'chrono-whats-new-seen-v2'
 
 const fmt = formatCompactDuration
 const fmtHms = formatHmsDuration
@@ -97,32 +134,7 @@ const timeLabel = (t: number) => new Date(t).toLocaleTimeString(undefined,{hour:
 const uid = () => Math.random().toString(36).slice(2,10)
 
 const playTimerChime = () => {
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-    if (!AudioCtx) return
-    const ctx = new AudioCtx()
-    if (ctx.state === 'suspended') {
-      ctx.resume().catch(() => {})
-    }
-    const now = ctx.currentTime
-    const playTone = (freq: number, start: number, dur: number) => {
-      const osc = ctx.createOscillator()
-      const gain = ctx.createGain()
-      osc.type = 'sine'
-      osc.frequency.setValueAtTime(freq, start)
-      gain.gain.setValueAtTime(0.12, start)
-      gain.gain.exponentialRampToValueAtTime(0.0001, start + dur)
-      osc.connect(gain)
-      gain.connect(ctx.destination)
-      osc.start(start)
-      osc.stop(start + dur)
-    }
-    playTone(523.25, now, 0.3)
-    playTone(659.25, now + 0.15, 0.3)
-    playTone(783.99, now + 0.30, 0.5)
-  } catch {
-    // Gracefully ignore audio errors or browser autoplay limitations
-  }
+  playChronoSound('phase_complete', { volume: 0.75, dedupeKey: 'phase_complete' })
 }
 
 function readStore() {
@@ -142,8 +154,9 @@ function readStore() {
         sidebarMode: (parsed.sidebarMode || 'expanded') as SidebarMode,
         dayStartHour: typeof parsed.dayStartHour === 'number' ? parsed.dayStartHour : 0,
         weekStartsOn: (parsed.weekStartsOn === 'sunday' ? 'sunday' : 'monday') as WeekStartPreference,
-        activeFocus: (parsed.activeFocus ? advanceFocusSession(parsed.activeFocus, Date.now()).session : null) as FocusSessionState | null,
-        focusConfig: (parsed.focusConfig || DEFAULT_FOCUS_CONFIG) as FocusSessionConfig,
+        activeFocus: (parsed.activeFocus ? normalizeFocusSessionState(parsed.activeFocus) : null) as FocusSessionState | null,
+        focusConfig: (parsed.focusConfig ? { ...DEFAULT_FOCUS_CONFIG, ...parsed.focusConfig } : DEFAULT_FOCUS_CONFIG) as FocusSessionConfig,
+        focusPreferences: normalizeFocusPreferences(parsed.focusPreferences),
       }
     }
   } catch { /* ignore damaged local cache */ }
@@ -161,6 +174,7 @@ function readStore() {
     weekStartsOn: 'monday' as WeekStartPreference,
     activeFocus: null as FocusSessionState | null,
     focusConfig: DEFAULT_FOCUS_CONFIG,
+    focusPreferences: normalizeFocusPreferences(null),
   }
 }
 
@@ -218,15 +232,52 @@ export default function App() {
   const queuedAfterBackRef = useRef<Page | null>(null)
   const [now,setNow] = useState(Date.now())
   const [timerInput,setTimerInput] = useState('25')
-  const [clockMode,setClockMode] = useState<'stopwatch'|'timer'|'focus'>(initial.activeFocus ? 'focus' : 'stopwatch')
+  const [clockMode,setClockMode] = useState<'stopwatch'|'timer'|'focus'>(
+    initial.activeFocus ? 'focus' : initial.active?.mode === 'timer' ? 'timer' : 'stopwatch'
+  )
   const [focusConfig, setFocusConfig] = useState<FocusSessionConfig>(initial.focusConfig ?? DEFAULT_FOCUS_CONFIG)
+  const [focusPrefs, setFocusPrefs] = useState<FocusPreferences>(initial.focusPreferences ?? DEFAULT_FOCUS_PREFERENCES)
   const [activeFocus, setActiveFocus] = useState<FocusSessionState | null>(initial.activeFocus ?? null)
+  const [customExtendOpen, setCustomExtendOpen] = useState(false)
+  const [customExtendInput, setCustomExtendInput] = useState('')
+  const [customExtendError, setCustomExtendError] = useState<string | null>(null)
+  const [allocationMinimizedId, setAllocationMinimizedId] = useState<string | null>(null)
+  const [rememberAllocationChoice, setRememberAllocationChoice] = useState(false)
+  const [toast, setToast] = useState<ChronoToast | null>(null)
+  const toastTimerRef = useRef<number | null>(null)
+  const [whatsNewOpen, setWhatsNewOpen] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage.getItem(RELEASE_SUMMARY_KEY) !== '1'
+    } catch {
+      return false
+    }
+  })
+  const [whatsNewPaused, setWhatsNewPaused] = useState(false)
+  const [thresholdCustomMode, setThresholdCustomMode] = useState<boolean>(
+    () => !(EXTENSION_THRESHOLD_PRESETS as readonly number[]).includes(
+      (initial.focusPreferences ?? DEFAULT_FOCUS_PREFERENCES).extensionThresholdMinutes
+    )
+  )
+  const [thresholdCustomInput, setThresholdCustomInput] = useState<string>(
+    () => String((initial.focusPreferences ?? DEFAULT_FOCUS_PREFERENCES).extensionThresholdMinutes)
+  )
+  const [thresholdError, setThresholdError] = useState<string | null>(null)
+  const [focusReminderInput, setFocusReminderInput] = useState<string>(
+    () => String(Math.max(1, Math.round((initial.focusPreferences ?? DEFAULT_FOCUS_PREFERENCES).focusReminder.offsetSeconds / 60)))
+  )
+  const [breakReminderInput, setBreakReminderInput] = useState<string>(
+    () => String(Math.max(1, Math.round((initial.focusPreferences ?? DEFAULT_FOCUS_PREFERENCES).breakReminder.offsetSeconds / 60)))
+  )
+  const savedIntervalIdsRef = useRef<Set<string>>(new Set(initial.sessions.map(s => s.id)))
+  const firedReminderPhaseIdsRef = useRef<Set<string>>(new Set())
+  const lastExtensionSubmitRef = useRef<{ key: string; at: number } | null>(null)
+  const transitionGuardRef = useRef<boolean>(false)
   const [selectedCategory,setSelectedCategory] = useState('')
   const [selectedSub,setSelectedSub] = useState('')
   const [assignOpen,setAssignOpen] = useState(false)
   const [pendingSessionId,setPendingSessionId] = useState<string|null>(null)
   const [pendingNotes,setPendingNotes] = useState('')
-  const [completedTimer,setCompletedTimer] = useState<{duration:number;finishedAt:number;sessionId:string}|null>(null)
+  const [completedTimer,setCompletedTimer] = useState<{duration:number;finishedAt:number;sessionId:string;extendedDuration?:number}|null>(null)
   const completedTimerRef = useRef(completedTimer)
   useEffect(()=>{ completedTimerRef.current = completedTimer },[completedTimer])
   const wakeLockRef = useRef<WakeLockSentinel | null>(null)
@@ -278,6 +329,7 @@ export default function App() {
     dailyGoalHours: Math.max(1, Number(goal) || 4),
     dayStartHour,
     weekStartsOn,
+    focusSettings: focusPrefs,
   })
   const skipCloudPrefsRef = useRef<AppPreferences | null>(null)
 
@@ -291,7 +343,9 @@ export default function App() {
       if (cloudSessions.length === 0 && prev.some(s => !s.cloudId)) return prev
       const cloudLocalIds = new Set(cloudSessions.map(s => s.id))
       const unsynced = prev.filter(s => !cloudLocalIds.has(s.id))
-      return [...cloudSessions, ...unsynced] as Session[]
+      const merged = [...cloudSessions, ...unsynced] as Session[]
+      merged.forEach(s => savedIntervalIdsRef.current.add(s.id))
+      return merged
     })
 
     setCategories(prev => {
@@ -302,11 +356,15 @@ export default function App() {
     })
 
     if (prefs) {
+      const normalizedFocus = prefs.focusSettings
+        ? normalizeFocusPreferences(prefs.focusSettings)
+        : undefined
       const normalizedPrefs: AppPreferences = {
         theme: prefs.theme,
         dailyGoalHours: Math.max(1, Number(prefs.dailyGoalHours) || 4),
         dayStartHour: typeof prefs.dayStartHour === 'number' ? prefs.dayStartHour : 0,
         weekStartsOn: prefs.weekStartsOn === 'sunday' ? 'sunday' : 'monday',
+        ...(normalizedFocus ? { focusSettings: normalizedFocus } : {}),
       }
       skipCloudPrefsRef.current = normalizedPrefs
       setTheme(normalizedPrefs.theme)
@@ -316,6 +374,13 @@ export default function App() {
       }
       if (prefs.weekStartsOn) {
         setWeekStartsOn(prefs.weekStartsOn)
+      }
+      if (normalizedFocus) {
+        setFocusPrefs(normalizedFocus)
+        setThresholdCustomMode(!(EXTENSION_THRESHOLD_PRESETS as readonly number[]).includes(normalizedFocus.extensionThresholdMinutes))
+        setThresholdCustomInput(String(normalizedFocus.extensionThresholdMinutes))
+        setFocusReminderInput(String(Math.max(1, Math.round(normalizedFocus.focusReminder.offsetSeconds / 60))))
+        setBreakReminderInput(String(Math.max(1, Math.round(normalizedFocus.breakReminder.offsetSeconds / 60))))
       }
     }
   }, [])
@@ -396,23 +461,103 @@ export default function App() {
     }
   }, [isRunning])
 
+  // Install global user-gesture listeners for Web Audio autoplay compliance
   useEffect(() => {
-    localStorage.setItem(STORE,JSON.stringify({
-      sessions,
-      categories,
-      active,
-      theme,
-      goal,
-      appFont,
-      clockFont,
-      clockStyle,
-      sidebarMode,
-      dayStartHour,
-      weekStartsOn,
-      activeFocus,
-      focusConfig,
-    }))
-  },[sessions,categories,active,theme,goal,appFont,clockFont,clockStyle,sidebarMode,dayStartHour,weekStartsOn,activeFocus,focusConfig])
+    return installAudioGestureListeners()
+  }, [])
+
+  // Immediately refresh timestamp when returning from background tab or device sleep
+  useEffect(() => {
+    const syncNow = () => setNow(Date.now())
+    const onVis = () => {
+      if (document.visibilityState === 'visible') syncNow()
+    }
+    window.addEventListener('focus', syncNow)
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.removeEventListener('focus', syncNow)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [])
+
+  const showToast = useCallback((next: Omit<ChronoToast, 'id'>, durationMs = 6000) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current)
+      toastTimerRef.current = null
+    }
+    const id = `toast_${Date.now()}_${uid()}`
+    setToast({ id, ...next })
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(curr => (curr?.id === id ? null : curr))
+      toastTimerRef.current = null
+    }, durationMs)
+  }, [])
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current)
+      toastTimerRef.current = null
+    }
+    setToast(null)
+  }, [])
+
+  const dismissWhatsNew = useCallback(() => {
+    setWhatsNewOpen(false)
+    try {
+      window.localStorage.setItem(RELEASE_SUMMARY_KEY, '1')
+    } catch { /* ignore storage quota errors */ }
+  }, [])
+
+  useEffect(() => {
+    if (!whatsNewOpen || whatsNewPaused || isImmersive || (isConfigured && !localModeOverride && !user)) {
+      return
+    }
+    let timerId: number | null = null
+    const scheduleHide = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId)
+        timerId = null
+      }
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        timerId = window.setTimeout(() => {
+          dismissWhatsNew()
+        }, 25000)
+      }
+    }
+    scheduleHide()
+    document.addEventListener('visibilitychange', scheduleHide)
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId)
+      document.removeEventListener('visibilitychange', scheduleHide)
+    }
+  }, [whatsNewOpen, whatsNewPaused, isImmersive, isConfigured, localModeOverride, user, dismissWhatsNew])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORE,JSON.stringify({
+        sessions,
+        categories,
+        active,
+        theme,
+        goal,
+        appFont,
+        clockFont,
+        clockStyle,
+        sidebarMode,
+        dayStartHour,
+        weekStartsOn,
+        activeFocus,
+        focusConfig,
+        focusPreferences: focusPrefs,
+      }))
+    } catch {
+      showToast({
+        title: 'Local storage warning',
+        message: 'Unable to persist local state changes. Please free browser storage space.',
+        tone: 'warning',
+      })
+    }
+  },[sessions,categories,active,theme,goal,appFont,clockFont,clockStyle,sidebarMode,dayStartHour,weekStartsOn,activeFocus,focusConfig,focusPrefs,showToast])
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -508,6 +653,7 @@ export default function App() {
       if (activeFocus.status === 'running' && activeFocus.phaseStartedAt) {
         focusElapsed += Math.max(0, (now - activeFocus.phaseStartedAt) / 1000);
       }
+      focusElapsed = Math.min(activeFocus.phaseDuration, focusElapsed);
       if (activeFocus.phaseStartedAt) {
         const focusStart = activeFocus.phaseStartedAt - (activeFocus.phaseElapsed * 1000);
         curr += getSessionDayOverlap(
@@ -553,10 +699,11 @@ export default function App() {
       activeFocus.phaseStartedAt &&
       now > activeFocus.phaseStartedAt
     ) {
+      const maxRemainingAfterElapsed = Math.max(0, activeFocus.phaseDuration - activeFocus.phaseElapsed)
       list.push({
         start: activeFocus.phaseStartedAt,
         end: now,
-        duration: Math.max(0, (now - activeFocus.phaseStartedAt) / 1000),
+        duration: Math.min(maxRemainingAfterElapsed, Math.max(0, (now - activeFocus.phaseStartedAt) / 1000)),
         source: 'focus',
         category: selectedCategory,
         subcategory: selectedSub,
@@ -688,10 +835,16 @@ export default function App() {
   }
 
   // ── Session management ─────────────────────────────────────────────────────
-  const saveSession = useCallback((data:{start:number;end:number;duration:number;source:'stopwatch'|'timer'|'manual'|'focus'|'break';category:string;subcategory:string;notes?:string;parentSessionId?:string}): Session | null =>{
+  const saveSession = useCallback((data:{id?:string;start:number;end:number;duration:number;source:'stopwatch'|'timer'|'manual'|'focus'|'break';category:string;subcategory:string;notes?:string;parentSessionId?:string;focusMetadata?:FocusIntervalMetadata}): Session | null =>{
     if(data.duration<1) return null
-    const session: Session = {id:uid(),...data}
-    setSessions(prev=>[session,...prev])
+    const targetId = data.id || uid()
+    if (savedIntervalIdsRef.current.has(targetId)) {
+      return null
+    }
+    savedIntervalIdsRef.current.add(targetId)
+    const { id: _ignoredId, ...rest } = data
+    const session: Session = {id:targetId,...rest}
+    setSessions(prev=> prev.some(s => s.id === session.id) ? prev : [session,...prev])
     if (user) {
       pushSession(session).then(cloudId => {
         if (cloudId) {
@@ -706,6 +859,8 @@ export default function App() {
     const delta=a.startedAt ? (end-a.startedAt)/1000 : 0
     const duration=a.mode==='stopwatch' ? a.elapsed+delta : Math.min(a.duration,a.elapsed+delta)
     const start=end-duration*1000
+    const hasTimerExtension = a.mode === 'timer' && (a.extendedDuration ?? 0) > 0
+    const completedPlanned = a.mode === 'timer' && duration + 1 >= a.duration
     const payload={
       start,
       end,
@@ -713,7 +868,10 @@ export default function App() {
       source:a.mode,
       category:a.category || '',
       subcategory:a.subcategory || '',
-      notes:a.notes
+      notes:a.notes,
+      ...(hasTimerExtension ? {
+        focusMetadata: buildTimerExtensionMetadata(a, duration, completedPlanned),
+      } : {}),
     }
 
     // Always immediately persist the session so completed time is NEVER lost
@@ -729,11 +887,15 @@ export default function App() {
       setCompletedTimer({
         duration: a.duration,
         finishedAt: end,
-        sessionId: saved?.id || ''
+        sessionId: saved?.id || '',
+        extendedDuration: a.extendedDuration,
       })
       playTimerChime()
     }
 
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
     setActive(null)
   },[saveSession])
 
@@ -765,13 +927,15 @@ export default function App() {
       dailyGoalHours: Math.max(1, Number(goal) || 4),
       dayStartHour,
       weekStartsOn,
+      focusSettings: focusPrefs,
     }
     const prefsMatch = (a: AppPreferences | null, b: AppPreferences) =>
       Boolean(a) &&
       a!.theme === b.theme &&
       a!.dailyGoalHours === b.dailyGoalHours &&
       a!.dayStartHour === b.dayStartHour &&
-      a!.weekStartsOn === b.weekStartsOn
+      a!.weekStartsOn === b.weekStartsOn &&
+      areFocusPreferencesEqual(a!.focusSettings, b.focusSettings)
 
     if (!mountedPrefsRef.current) {
       mountedPrefsRef.current = true
@@ -805,35 +969,57 @@ export default function App() {
       pushPreferences(currentPrefs)
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [theme, goal, dayStartHour, weekStartsOn, user])
+  }, [theme, goal, dayStartHour, weekStartsOn, focusPrefs, user])
 
   // ── Timer controls ─────────────────────────────────────────────────────────
   const startStopwatch = () => {
     const timestamp = Date.now()
     setNow(timestamp)
     setCompletedTimer(null)
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
     setClockMode('stopwatch')
     setActive({mode:'stopwatch',status:'running',startedAt:timestamp,elapsed:0,duration:0,category:selectedCategory,subcategory:selectedSub})
   }
   const startTimer = () => {
+    markAudioUserInteraction()
     const timestamp = Date.now()
     setNow(timestamp)
     setCompletedTimer(null)
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
     setClockMode('timer')
     const seconds=Math.max(1,Math.round(Number(timerInput)*60))
-    setActive({mode:'timer',status:'running',startedAt:timestamp,elapsed:0,duration:seconds,category:selectedCategory,subcategory:selectedSub})
+    setActive({
+      id: `tmr_${timestamp}_${uid()}`,
+      mode:'timer',
+      status:'running',
+      startedAt:timestamp,
+      elapsed:0,
+      duration:seconds,
+      baseDuration:seconds,
+      extendedDuration:0,
+      extensionHistory:[],
+      category:selectedCategory,
+      subcategory:selectedSub,
+    })
   }
   const pause = () => { if(!active) return; const timestamp=Date.now(); setNow(timestamp); const delta=active.startedAt ? (timestamp-active.startedAt)/1000 : 0; setActive({...active,status:'paused',startedAt:null,elapsed:active.elapsed+delta}) }
   const resume = () => { if(active) { const timestamp=Date.now(); setNow(timestamp); setActive({...active,status:'running',startedAt:timestamp}) } }
   const stop = () => { if(!active) return; const timestamp=Date.now(); setNow(timestamp); const delta=active.status==='running' && active.startedAt ? (timestamp-active.startedAt)/1000 : 0; finishActive({...active,elapsed:active.elapsed+delta,startedAt:null},timestamp) }
   const reset = () => {
     setNow(Date.now())
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
     setActive(null)
     setCompletedTimer(null)
   }
 
   // ── Focus Session controls & state machine ──────────────────────────────────
-  const notifyPhase = (title: string, body: string) => {
+  const notifyPhase = useCallback((title: string, body: string) => {
     if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
       try {
         new Notification(title, {
@@ -842,11 +1028,45 @@ export default function App() {
         })
       } catch {}
     }
-  }
+  }, [])
+
+  const persistCompletedFocusInterval = useCallback((int: FocusIntervalRecord, session: FocusSessionState) => {
+    if (int.duration < 1) return null
+    const isFocus = int.phase === 'focus'
+    const extNote = int.extendedDuration && int.extendedDuration > 0
+      ? ` · +${Math.round(int.extendedDuration / 60)}m extended`
+      : ''
+    const earlyNote = int.endedEarly ? ' · Ended early' : ''
+    // Note: Keep 'break' word strictly out of focus notes because isSessionBreak() checks notes text
+    const notes = isFocus
+      ? `Focus cycle ${int.cycle}/${session.config.totalCycles}${extNote}${earlyNote}`
+      : `${int.phase === 'long_break' ? 'Long' : 'Short'} break (Cycle ${int.cycle})${extNote}${earlyNote}`
+
+    return saveSession({
+      id: int.id,
+      start: int.startTime,
+      end: int.endTime,
+      duration: int.duration,
+      source: isFocus ? 'focus' : 'break',
+      category: session.category || selectedCategory,
+      subcategory: isFocus
+        ? (session.subcategory || selectedSub)
+        : `${int.phase === 'long_break' ? 'Long' : 'Short'} break`,
+      notes,
+      parentSessionId: session.id,
+      focusMetadata: buildIntervalMetadata(int, session),
+    })
+  }, [saveSession, selectedCategory, selectedSub])
 
   const startFocus = () => {
+    markAudioUserInteraction()
     const timestamp = Date.now()
     setCompletedTimer(null)
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
+    setAllocationMinimizedId(null)
+    setRememberAllocationChoice(false)
     const newSession = createFocusSession(focusConfig, selectedCategory, selectedSub)
     const running = startFocusSession(newSession, timestamp)
     setActiveFocus(running)
@@ -865,29 +1085,205 @@ export default function App() {
   }
 
   const resumeFocus = () => {
+    markAudioUserInteraction()
     if (!activeFocus || activeFocus.status !== 'paused') return
     const timestamp = Date.now()
     setNow(timestamp)
     setActiveFocus(resumeFocusSession(activeFocus, timestamp))
   }
 
-  const skipActiveBreak = () => {
+  const resetCustomExtendUi = () => {
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
+  }
+
+  const handleExtendPhase = (minutesInput: unknown): boolean => {
+    markAudioUserInteraction()
+    const isTimerTarget = clockMode === 'timer' && active?.mode === 'timer'
+    const isFocusTarget = clockMode === 'focus' && activeFocus !== null
+    if (!isTimerTarget && !isFocusTarget) return false
+
+    const timestamp = Date.now()
+    const targetKey = isTimerTarget
+      ? (active!.id || 'timer')
+      : (activeFocus!.currentPhaseId || activeFocus!.id)
+    const key = `${targetKey}:${String(minutesInput).trim()}`
+
+    if (
+      lastExtensionSubmitRef.current &&
+      lastExtensionSubmitRef.current.key === key &&
+      timestamp - lastExtensionSubmitRef.current.at < 600
+    ) {
+      return false
+    }
+
+    const reportFailure = (duplicate: boolean | undefined, errorMsg: string) => {
+      if (duplicate) return
+      if (customExtendOpen) {
+        setCustomExtendError(errorMsg)
+      } else {
+        showToast({ title: 'Extension unavailable', message: errorMsg, tone: 'warning' }, 4000)
+      }
+    }
+
+    let event: ReturnType<typeof extendActiveCountdownTimer>['event']
+    let toastTitle = ''
+    let toastTone: ChronoToast['tone'] = 'focus'
+
+    if (isTimerTarget) {
+      const res = extendActiveCountdownTimer(active, minutesInput, timestamp, {
+        dedupeWindowMs: 600,
+      })
+      if (!res.ok || !res.event) {
+        reportFailure(res.duplicate, res.error || 'Unable to extend active timer.')
+        return false
+      }
+      setActive(res.timer)
+      event = res.event
+      toastTitle = 'Timer extended'
+      toastTone = 'focus'
+    } else {
+      const res = extendActiveFocusPhase(activeFocus, minutesInput, timestamp, {
+        dedupeWindowMs: 600,
+        reminderPrefs: focusPrefs,
+      })
+      if (!res.ok || !res.event) {
+        reportFailure(res.duplicate, res.error || 'Unable to extend active phase.')
+        return false
+      }
+      setActiveFocus(res.session)
+      event = res.event
+      toastTitle = res.session.currentPhase === 'focus'
+        ? 'Focus extended'
+        : res.session.currentPhase === 'long_break'
+        ? 'Long break extended'
+        : 'Short break extended'
+      toastTone = res.session.currentPhase === 'focus' ? 'focus' : 'break'
+    }
+
+    lastExtensionSubmitRef.current = { key, at: timestamp }
+    setNow(timestamp)
+    resetCustomExtendUi()
+
+    const addedMins = Math.round(event.addedSeconds / 60)
+    showToast({
+      title: toastTitle,
+      message: `Added +${addedMins} ${addedMins === 1 ? 'minute' : 'minutes'} · Ends at ${timeLabel(event.updatedPlannedEndAt)}`,
+      tone: toastTone,
+    }, 3500)
+    return true
+  }
+
+  const handleTakeBreakNow = () => {
+    markAudioUserInteraction()
+    if (!activeFocus || activeFocus.currentPhase !== 'focus' || transitionGuardRef.current) return
+    transitionGuardRef.current = true
+    window.setTimeout(() => { transitionGuardRef.current = false }, 350)
+
+    const timestamp = Date.now()
+    const res = takeBreakNow(activeFocus, focusPrefs.unusedFocusPolicy, timestamp)
+    if (!res.ok) {
+      showToast({
+        title: 'Cannot start break early',
+        message: res.error || 'No break is scheduled after this focus block.',
+        tone: 'warning',
+      }, 4000)
+      return
+    }
+
+    if (res.completedFocusInterval) {
+      persistCompletedFocusInterval(res.completedFocusInterval, res.session)
+    }
+
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
+    setAllocationMinimizedId(null)
+    setRememberAllocationChoice(false)
+    setActiveFocus(res.session)
+    setNow(timestamp)
+
+    if (res.allocationEvent?.reason === 'no_remaining_focus_blocks') {
+      showToast({
+        title: 'Break started',
+        message: `No remaining focus blocks — ${durationLabel(res.allocationEvent.discardedSeconds)} unused focus time recorded as unallocated.`,
+        tone: 'info',
+      }, 5500)
+    }
+  }
+
+  const handleResolveAllocation = (allocationId: string, action: UnusedFocusResolutionAction) => {
     if (!activeFocus) return
+    const timestamp = Date.now()
+    const res = resolvePendingAllocation(activeFocus, allocationId, action, timestamp)
+    if (!res.ok || !res.allocationEvent) {
+      if (res.duplicate) {
+        setActiveFocus(res.session)
+        return
+      }
+      showToast({
+        title: 'Allocation unavailable',
+        message: res.error || 'Could not apply unused focus time.',
+        tone: 'warning',
+      }, 4500)
+      return
+    }
+
+    const event = res.allocationEvent
+    setActiveFocus(res.session)
+    setAllocationMinimizedId(null)
+    setNow(timestamp)
+
+    // Update saved focus interval record metadata (never modifying actual duration or timestamps)
+    const matchingInt = res.session.intervals.find(int => int.id === event.sourceIntervalId)
+    if (matchingInt) {
+      const updatedMeta = buildIntervalMetadata(matchingInt, res.session)
+      let updatedRecord: Session | null = null
+      setSessions(prev => prev.map(s => {
+        if (s.id !== event.sourceIntervalId) return s
+        updatedRecord = { ...s, focusMetadata: updatedMeta }
+        return updatedRecord
+      }))
+      if (user && updatedRecord) {
+        pushSession(updatedRecord)
+      }
+    }
+
+    if (rememberAllocationChoice) {
+      setFocusPrefs(prev => ({ ...prev, unusedFocusPolicy: action }))
+      setRememberAllocationChoice(false)
+    }
+
+    const unusedLabel = durationLabel(event.unusedSeconds)
+    const summaryMsg = event.action === 'carry'
+      ? `Carried ${unusedLabel} into Cycle ${event.targetCycles[0]?.cycle ?? ''} focus.`
+      : event.action === 'distribute'
+      ? `Distributed ${unusedLabel} across ${event.targetCycles.length} remaining focus ${event.targetCycles.length === 1 ? 'block' : 'blocks'}.`
+      : `Recorded ${unusedLabel} unused planned time as discarded.`
+
+    showToast({
+      title: 'Unused focus time handled',
+      message: summaryMsg,
+      tone: 'info',
+    }, 4500)
+  }
+
+  const skipActiveBreak = () => {
+    markAudioUserInteraction()
+    if (!activeFocus || activeFocus.currentPhase === 'focus' || transitionGuardRef.current) return
+    transitionGuardRef.current = true
+    window.setTimeout(() => { transitionGuardRef.current = false }, 350)
+
     const timestamp = Date.now()
     const skipped = skipBreak(activeFocus, timestamp)
     const lastInt = skipped.intervals[skipped.intervals.length - 1]
     if (lastInt && !lastInt.completed) {
-      saveSession({
-        start: lastInt.startTime,
-        end: lastInt.endTime,
-        duration: lastInt.duration,
-        source: 'break',
-        category: activeFocus.category || selectedCategory,
-        subcategory: `${lastInt.phase === 'long_break' ? 'Long' : 'Short'} break`,
-        notes: `Skipped ${lastInt.phase === 'long_break' ? 'long' : 'short'} break (Cycle ${lastInt.cycle})`,
-        parentSessionId: activeFocus.id,
-      })
+      persistCompletedFocusInterval(lastInt, skipped)
     }
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
     setActiveFocus(skipped)
     setNow(timestamp)
   }
@@ -897,27 +1293,29 @@ export default function App() {
     const timestamp = Date.now()
     const { session: ended, finalInterval } = endFocusSession(activeFocus, timestamp, true)
     if (finalInterval) {
-      const isFocus = finalInterval.phase === 'focus'
-      saveSession({
-        start: finalInterval.startTime,
-        end: finalInterval.endTime,
-        duration: finalInterval.duration,
-        source: isFocus ? 'focus' : 'break',
-        category: activeFocus.category || selectedCategory,
-        subcategory: isFocus ? (activeFocus.subcategory || selectedSub) : `${finalInterval.phase === 'long_break' ? 'Long' : 'Short'} break`,
-        notes: isFocus ? `Focus cycle ${finalInterval.cycle}/${activeFocus.config.totalCycles}` : `${finalInterval.phase === 'long_break' ? 'Long' : 'Short'} break`,
-        parentSessionId: activeFocus.id,
-      })
+      persistCompletedFocusInterval(finalInterval, ended)
     }
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
+    setAllocationMinimizedId(null)
     setActiveFocus(ended)
     setNow(timestamp)
   }
 
   const discardFocusSession = () => {
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
+    setAllocationMinimizedId(null)
     setActiveFocus(null)
   }
 
   const resetFocusToSetup = () => {
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
+    setAllocationMinimizedId(null)
     setActiveFocus(null)
   }
 
@@ -965,56 +1363,99 @@ export default function App() {
     return calculateEstimatedSessionDuration(focusConfig)
   }, [focusConfig])
 
-  // ── Focus Session background ticker & phase transitions ────────────────────
+  // ── Focus Session background ticker, recovery, transitions & reminders ─────
   useEffect(() => {
     if (!activeFocus || activeFocus.status !== 'running') return
     const result = advanceFocusSession(activeFocus, now)
 
     if (result.completedIntervals.length > 0) {
       result.completedIntervals.forEach(int => {
-        const isFocus = int.phase === 'focus'
-        saveSession({
-          start: int.startTime,
-          end: int.endTime,
-          duration: int.duration,
-          source: isFocus ? 'focus' : 'break',
-          category: activeFocus.category || selectedCategory,
-          subcategory: isFocus
-            ? (activeFocus.subcategory || selectedSub)
-            : `${int.phase === 'long_break' ? 'Long' : 'Short'} break`,
-          notes: isFocus
-            ? `Focus cycle ${int.cycle}/${activeFocus.config.totalCycles}`
-            : `${int.phase === 'long_break' ? 'Long' : 'Short'} break (Cycle ${int.cycle})`,
-          parentSessionId: activeFocus.id,
-        })
+        persistCompletedFocusInterval(int, result.session)
       })
 
-      if (activeFocus.config.soundEnabled) {
+      const lastCompleted = result.completedIntervals[result.completedIntervals.length - 1]
+      const isRecentCompletion = now - lastCompleted.endTime <= 15_000
+
+      if (isRecentCompletion && activeFocus.config.soundEnabled) {
         playTimerChime()
       }
 
-      if (result.sessionFinished) {
-        notifyPhase(
-          'Focus Session Completed!',
-          `You completed all ${activeFocus.config.totalCycles} focus cycles.`
-        )
-      } else if (result.phaseTransitioned) {
-        const nextLabel = result.phaseTransitioned.toPhase === 'focus'
-          ? `Focus Cycle ${result.phaseTransitioned.cycle + 1}`
-          : result.phaseTransitioned.toPhase === 'long_break'
-          ? 'Long Break'
-          : 'Short Break'
-        notifyPhase(
-          'Phase Completed',
-          `Time for ${nextLabel}!`
-        )
+      if (isRecentCompletion) {
+        if (result.sessionFinished) {
+          notifyPhase(
+            'Focus Session Completed!',
+            `You completed all ${activeFocus.config.totalCycles} focus cycles.`
+          )
+        } else if (result.phaseTransitioned) {
+          const nextLabel = result.phaseTransitioned.toPhase === 'focus'
+            ? `Focus Cycle ${result.session.currentCycle}`
+            : result.phaseTransitioned.toPhase === 'long_break'
+            ? 'Long Break'
+            : 'Short Break'
+          notifyPhase(
+            'Phase Completed',
+            `Time for ${nextLabel}!`
+          )
+        }
       }
+
+      setCustomExtendOpen(false)
+      setCustomExtendError(null)
+      setActiveFocus(result.session)
+      return
     }
 
-    if (result.session !== activeFocus) {
-      setActiveFocus(result.session)
+    // Evaluate transition reminder ONLY on the currently active non-expired phase
+    const evalRes = evaluatePhaseReminder(activeFocus, focusPrefs, now)
+    if (evalRes.shouldFire && evalRes.phaseId && !firedReminderPhaseIdsRef.current.has(evalRes.phaseId)) {
+      firedReminderPhaseIdsRef.current.add(evalRes.phaseId)
+      setActiveFocus(prev => (prev ? markPhaseReminderFired(prev, evalRes.phaseId!, now) : prev))
+      if (evalRes.title && evalRes.message) {
+        showToast({
+          title: evalRes.title,
+          message: evalRes.message,
+          tone: activeFocus.currentPhase === 'focus' ? 'focus' : 'break',
+        }, 7000)
+        notifyPhase(evalRes.title, evalRes.message)
+      }
+      if (evalRes.sound) {
+        playChronoSound(evalRes.sound, {
+          volume: evalRes.volume ?? 0.7,
+          dedupeKey: evalRes.phaseId,
+        })
+      }
     }
-  }, [now, activeFocus, saveSession, selectedCategory, selectedSub])
+  }, [now, activeFocus, focusPrefs, persistCompletedFocusInterval, notifyPhase, showToast])
+
+  // Precision wake-up timeouts for upcoming transition reminders and exact phase end
+  useEffect(() => {
+    if (!activeFocus || activeFocus.status !== 'running') return
+    const currentNow = Date.now()
+    const evalRes = evaluatePhaseReminder(activeFocus, focusPrefs, currentNow)
+    const remainingMs = Math.max(0, Math.round(getPhaseRemainingTime(activeFocus, currentNow) * 1000))
+
+    const timers: number[] = []
+    if (evalRes.reason === 'not_yet' && typeof evalRes.msUntilTrigger === 'number') {
+      timers.push(window.setTimeout(() => setNow(Date.now()), Math.min(evalRes.msUntilTrigger + 25, 2_147_483_000)))
+    }
+    if (remainingMs > 0) {
+      timers.push(window.setTimeout(() => setNow(Date.now()), Math.min(remainingMs + 25, 2_147_483_000)))
+    }
+    return () => {
+      timers.forEach(id => window.clearTimeout(id))
+    }
+  }, [activeFocus, focusPrefs])
+
+  // Precision wake-up timeout for Countdown Timer completion (re-arms automatically after extensions)
+  useEffect(() => {
+    if (!active || active.mode !== 'timer' || active.status !== 'running' || active.startedAt === null) return
+    const currentNow = Date.now()
+    const remaining = active.duration - active.elapsed - Math.max(0, (currentNow - active.startedAt) / 1000)
+    const remainingMs = Math.max(0, Math.round(remaining * 1000))
+    if (remainingMs <= 0) return
+    const timeoutId = window.setTimeout(() => setNow(Date.now()), Math.min(remainingMs + 25, 2_147_483_000))
+    return () => window.clearTimeout(timeoutId)
+  }, [active])
 
   const closeAssignModal = () => {
     setPendingSessionId(null)
@@ -1155,7 +1596,8 @@ export default function App() {
 
   // Screen Wake Lock API during active immersive tracking
   useEffect(() => {
-    if (isImmersive && active?.status === 'running') {
+    const isAnyTrackingRunning = active?.status === 'running' || activeFocus?.status === 'running'
+    if (isImmersive && isAnyTrackingRunning) {
       if ('wakeLock' in navigator) {
         navigator.wakeLock.request('screen').then(lock => {
           wakeLockRef.current = lock
@@ -1173,7 +1615,7 @@ export default function App() {
         wakeLockRef.current = null
       }
     }
-  }, [isImmersive, active?.status])
+  }, [isImmersive, active?.status, activeFocus?.status])
 
   // Keyboard shortcuts: Space (Start/Pause), Escape (Exit), R (Reset when stopped/paused)
   useEffect(() => {
@@ -1182,9 +1624,24 @@ export default function App() {
       const target = e.target as HTMLElement
       if (target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable) return
 
+      const hasPendingAllocModal = Boolean(
+        activeFocus?.pendingAllocation && allocationMinimizedId !== activeFocus.pendingAllocation.id
+      )
+
       if (e.key === 'Escape') {
         e.preventDefault()
+        if (hasPendingAllocModal && activeFocus?.pendingAllocation) {
+          setAllocationMinimizedId(activeFocus.pendingAllocation.id)
+          return
+        }
+        if (customExtendOpen) {
+          setCustomExtendOpen(false)
+          setCustomExtendError(null)
+          return
+        }
         exitImmersive()
+      } else if (hasPendingAllocModal) {
+        return
       } else if (e.code === 'Space') {
         e.preventDefault()
         revealControls()
@@ -1219,7 +1676,7 @@ export default function App() {
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isImmersive, active, activeFocus, clockMode, revealControls])
+  }, [isImmersive, active, activeFocus, clockMode, revealControls, allocationMinimizedId, customExtendOpen])
 
   // Click outside to close sidebar layout menu
   useEffect(() => {
@@ -1636,6 +2093,7 @@ export default function App() {
         sidebarMode,
         dayStartHour,
         weekStartsOn,
+        focusPreferences: focusPrefs,
       }
     }
     const url=URL.createObjectURL(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}))
@@ -1670,6 +2128,7 @@ export default function App() {
       if (activeFocus.status === 'running' && activeFocus.phaseStartedAt) {
         focusElapsed += Math.max(0, (now - activeFocus.phaseStartedAt) / 1000);
       }
+      focusElapsed = Math.min(activeFocus.phaseDuration, focusElapsed);
       if (activeFocus.phaseStartedAt) {
         const focusStart = activeFocus.phaseStartedAt - (activeFocus.phaseElapsed * 1000);
         curr += getSessionDayOverlap(
@@ -1688,6 +2147,66 @@ export default function App() {
 
     return past + curr;
   },[sessions, categories, active, elapsed, activeFocus, now, weekRange]);
+
+  // ── Focus Sessions & Countdown Timer V2 UI view derivations ─────────────────
+  const focusRemainingSeconds = activeFocus ? getPhaseRemainingTime(activeFocus, now) : 0
+  const timerRemainingSeconds = active?.mode === 'timer' ? elapsed : 0
+  const extensionThresholdSeconds = focusPrefs.extensionThresholdMinutes * 60
+  const showFocusExtensionControls = Boolean(
+    clockMode === 'focus' &&
+    activeFocus &&
+    activeFocus.status !== 'idle' &&
+    activeFocus.status !== 'completed' &&
+    activeFocus.status !== 'cancelled' &&
+    focusRemainingSeconds > 0 &&
+    focusRemainingSeconds <= extensionThresholdSeconds &&
+    (activeFocus.status === 'running' || activeFocus.phaseElapsed > 0)
+  )
+  const showTimerExtensionControls = Boolean(
+    clockMode === 'timer' &&
+    active?.mode === 'timer' &&
+    timerRemainingSeconds > 0 &&
+    timerRemainingSeconds <= extensionThresholdSeconds
+  )
+  const showExtensionControls = showFocusExtensionControls || showTimerExtensionControls
+  const extensionTargetLabel: 'focus' | 'timer' = clockMode === 'timer' ? 'timer' : 'focus'
+  const canExtendNow = Boolean(
+    (clockMode === 'focus' && activeFocus && activeFocus.status === 'running' && focusRemainingSeconds > 0) ||
+    (clockMode === 'timer' && active?.mode === 'timer' && active.status === 'running' && timerRemainingSeconds > 0)
+  )
+
+  useEffect(() => {
+    setCustomExtendOpen(false)
+    setCustomExtendInput('')
+    setCustomExtendError(null)
+  }, [clockMode])
+  const canTakeBreakNow = Boolean(
+    activeFocus &&
+    activeFocus.currentPhase === 'focus' &&
+    (activeFocus.status === 'running' || activeFocus.status === 'paused') &&
+    !getNextPhaseInfo('focus', activeFocus.currentCycle, activeFocus.config).isCompleted
+  )
+  const pendingAlloc = activeFocus && activeFocus.status !== 'completed' && activeFocus.status !== 'cancelled'
+    ? (activeFocus.pendingAllocation ?? null)
+    : null
+  const allocationModalOpen = Boolean(pendingAlloc && allocationMinimizedId !== pendingAlloc.id)
+  const allocationEligibleCycles = pendingAlloc && activeFocus
+    ? getRemainingFocusCycles(
+        activeFocus.currentPhase === 'focus' && activeFocus.currentCycle > pendingAlloc.sourceCycle
+          ? activeFocus.currentCycle - 1
+          : pendingAlloc.sourceCycle,
+        activeFocus.config.totalCycles
+      )
+    : []
+
+  const formatSecondsFriendly = (sec: number): string => {
+    const clean = Math.max(0, Math.round(sec))
+    const m = Math.floor(clean / 60)
+    const s = clean % 60
+    if (m === 0) return `${s} ${s === 1 ? 'second' : 'seconds'}`
+    if (s === 0) return `${m} ${m === 1 ? 'minute' : 'minutes'}`
+    return `${m}m ${s}s`
+  }
 
   // ── Auth loading state ────────────────────────────────────────────────────
   if (authLoading) {
@@ -1775,42 +2294,24 @@ export default function App() {
               {sidebarMenuOpen && (
                 <div className="sidebar-mode-menu">
                   <div className="menu-header">Sidebar View</div>
-                  <button
-                    type="button"
-                    className={`sidebar-menu-item ${sidebarMode === 'expanded' ? 'active' : ''}`}
-                    onClick={() => { setSidebarMode('expanded'); setSidebarMenuOpen(false); }}
-                  >
-                    <PanelLeft size={15}/>
-                    <div className="item-text">
-                      <b>Expanded</b>
-                      <span>Full navigation</span>
-                    </div>
-                    {sidebarMode === 'expanded' && <Check size={14} className="check-icon"/>}
-                  </button>
-                  <button
-                    type="button"
-                    className={`sidebar-menu-item ${sidebarMode === 'compact' ? 'active' : ''}`}
-                    onClick={() => { setSidebarMode('compact'); setSidebarMenuOpen(false); }}
-                  >
-                    <Sidebar size={15}/>
-                    <div className="item-text">
-                      <b>Compact</b>
-                      <span>Icon rail only</span>
-                    </div>
-                    {sidebarMode === 'compact' && <Check size={14} className="check-icon"/>}
-                  </button>
-                  <button
-                    type="button"
-                    className={`sidebar-menu-item ${sidebarMode === 'hidden' ? 'active' : ''}`}
-                    onClick={() => { setSidebarMode('hidden'); setSidebarMenuOpen(false); }}
-                  >
-                    <PanelLeftClose size={15}/>
-                    <div className="item-text">
-                      <b>Hidden</b>
-                      <span>Maximum canvas width</span>
-                    </div>
-                    {sidebarMode === 'hidden' && <Check size={14} className="check-icon"/>}
-                  </button>
+                  {([
+                    ['expanded', PanelLeft, 'Expanded'],
+                    ['compact', Sidebar, 'Compact'],
+                    ['hidden', PanelLeftClose, 'Hidden'],
+                  ] as const).map(([mode, Icon, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`sidebar-menu-item ${sidebarMode === mode ? 'active' : ''}`}
+                      onClick={() => { setSidebarMode(mode); setSidebarMenuOpen(false); }}
+                    >
+                      <Icon size={15}/>
+                      <div className="item-text">
+                        <b>{label}</b>
+                      </div>
+                      {sidebarMode === mode && <Check size={14} className="check-icon"/>}
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
@@ -1838,7 +2339,7 @@ export default function App() {
             <LiquidGlass as="button" key={id} className={`nav-item ${page===id?'active':''}`} onClick={()=>navigateTo(id)} title={label} radius={14} bevelDepth={8} scale={20}>
               <Icon size={18}/>
               <span>{label}</span>
-              {id==='clock'&&active&&<i className="nav-live"/>}
+              {id==='clock'&&(active || (activeFocus && activeFocus.status !== 'completed' && activeFocus.status !== 'cancelled'))&&<i className="nav-live"/>}
             </LiquidGlass>
           ))}
         </nav>
@@ -1996,6 +2497,16 @@ export default function App() {
                           <b>{getFocusSessionTotals(activeFocus).completedCycles} of {activeFocus.config.totalCycles}</b>
                         </div>
                       </div>
+                      {(() => {
+                        const acc = getFocusSessionAccounting(activeFocus)
+                        const parts: string[] = []
+                        if (acc.extendedFocusSeconds > 0) parts.push(`+${durationLabel(acc.extendedFocusSeconds)} focus extended`)
+                        if (acc.extendedBreakSeconds > 0) parts.push(`+${durationLabel(acc.extendedBreakSeconds)} break extended`)
+                        if (acc.reallocatedFocusSeconds > 0) parts.push(`${durationLabel(acc.reallocatedFocusSeconds)} reallocated`)
+                        if (acc.discardedFocusSeconds > 0) parts.push(`${durationLabel(acc.discardedFocusSeconds)} unused discarded`)
+                        if (parts.length === 0) return null
+                        return <div className="focus-completion-meta">{parts.join(' · ')}</div>
+                      })()}
                       <LiquidGlass as="button" className="primary-btn clock-start" onClick={resetFocusToSetup} radius={999} bevelDepth={12} scale={26}>
                         New Session
                       </LiquidGlass>
@@ -2019,9 +2530,14 @@ export default function App() {
                         <LiquidGlass as="button" className="primary-btn clock-start" onClick={activeFocus.status === 'running' ? pauseFocus : resumeFocus} radius={999} bevelDepth={12} scale={32}>
                           {activeFocus.status === 'running' ? <Pause size={17}/> : <Play size={17}/>} {activeFocus.status === 'running' ? 'Pause' : 'Resume'}
                         </LiquidGlass>
+                        {canTakeBreakNow && (
+                          <LiquidGlass as="button" className="soft-btn" onClick={handleTakeBreakNow} radius={999} bevelDepth={10} scale={22}>
+                            <Coffee size={16}/> Take Break Now
+                          </LiquidGlass>
+                        )}
                         {activeFocus.currentPhase !== 'focus' && (
                           <LiquidGlass as="button" className="soft-btn" onClick={skipActiveBreak} radius={999} bevelDepth={10} scale={22}>
-                            <FastForward size={16}/> Skip break
+                            <FastForward size={16}/> End Break Now
                           </LiquidGlass>
                         )}
                         <LiquidGlass as="button" className="soft-btn" onClick={finishFocusSession} radius={999} bevelDepth={10} scale={22}>
@@ -2034,6 +2550,14 @@ export default function App() {
                           <Maximize2 size={16}/>
                         </LiquidGlass>
                       </div>
+                      {pendingAlloc && allocationMinimizedId === pendingAlloc.id && (
+                        <div className="focus-pending-alloc-banner">
+                          <span>{formatSecondsFriendly(pendingAlloc.unusedSeconds)} of planned focus time is unallocated.</span>
+                          <LiquidGlass as="button" className="soft-btn focus-pending-alloc-btn" onClick={() => setAllocationMinimizedId(null)} radius={999} bevelDepth={6} scale={14}>
+                            Choose option
+                          </LiquidGlass>
+                        </div>
+                      )}
                     </>
                   ) : (
                     <>
@@ -2247,7 +2771,13 @@ export default function App() {
                       <Sparkles size={18} className="complete-sparkle"/>
                       <div>
                         <b>{Math.max(1, Math.round(completedTimer.duration / 60))} min timer completed!</b>
-                        <span>Session saved ({fmt(Math.max(0, Math.floor((now - completedTimer.finishedAt)/1000)))} overtime)</span>
+                        <span>
+                          Session saved (
+                          {completedTimer.extendedDuration && completedTimer.extendedDuration > 0
+                            ? `+${Math.round(completedTimer.extendedDuration / 60)}m extended · `
+                            : ''}
+                          {fmt(Math.max(0, Math.floor((now - completedTimer.finishedAt)/1000)))} overtime)
+                        </span>
                       </div>
                     </div>
                     <LiquidGlass as="button" className="soft-btn" onClick={()=>setCompletedTimer(null)} radius={999} bevelDepth={6} scale={14}>
@@ -2256,6 +2786,31 @@ export default function App() {
                   </div>
                 )}
                 <div className="clock-footnote">{active || activeFocus ? 'Your time is being recorded.' : 'One clock. Three ways to track your time.'}</div>
+
+                {showExtensionControls && (
+                  <FocusExtensionDock
+                    targetLabel={extensionTargetLabel}
+                    canExtend={canExtendNow}
+                    customOpen={customExtendOpen}
+                    customValue={customExtendInput}
+                    customError={customExtendError}
+                    onQuickExtend={(m) => handleExtendPhase(m)}
+                    onToggleCustom={() => {
+                      setCustomExtendOpen(prev => !prev)
+                      setCustomExtendError(null)
+                    }}
+                    onCustomValueChange={(val) => {
+                      setCustomExtendInput(val)
+                      if (customExtendError) setCustomExtendError(null)
+                    }}
+                    onCustomSubmit={() => handleExtendPhase(customExtendInput)}
+                    onCustomCancel={() => {
+                      setCustomExtendOpen(false)
+                      setCustomExtendInput('')
+                      setCustomExtendError(null)
+                    }}
+                  />
+                )}
               </section>
             </div>
 
@@ -2419,7 +2974,7 @@ export default function App() {
                   <h3>Day starts at</h3>
                   <p>Choose when your tracking day resets.</p>
                 </div>
-                <div style={{minWidth:'220px'}}>
+                <div className="setting-day-start-select">
                   <CustomSelect
                     value={String(dayStartHour)}
                     onChange={v=>setDayStartHour(Number(v))}
@@ -2590,6 +3145,223 @@ export default function App() {
                   <LiquidGlass as="button" className="soft-btn" onClick={exportJSON} radius={999} bevelDepth={8} scale={22}><Download size={16}/> Export JSON</LiquidGlass>
                 </div>
               </div>
+            </div>
+
+            <div className="panel settings-panel focus-settings-panel" aria-label="Focus Sessions settings">
+              <div className="focus-settings-header">
+                <div className="focus-settings-header-top">
+                  <div>
+                    <div className="eyebrow">FOCUS SESSIONS</div>
+                    <h2>Flexible Time Management</h2>
+                  </div>
+                  <button
+                    type="button"
+                    className="whats-new-link-btn focus-whats-new-btn"
+                    onClick={() => {
+                      setWhatsNewPaused(false)
+                      setWhatsNewOpen(true)
+                    }}
+                  >
+                    <Sparkles size={13} /> What&apos;s new
+                  </button>
+                </div>
+                <p>Configure extension controls for Focus Sessions and Timers, unused focus time handling, and independent phase reminders.</p>
+              </div>
+
+              <div className="setting-row focus-setting-stack">
+                <div className="focus-setting-row-top">
+                  <div>
+                    <h3>Show extension controls when remaining time is below</h3>
+                    <p>Extension options (+1m, +5m, +10m, Custom) appear on Focus Sessions and Timers inside this remaining-time threshold.</p>
+                  </div>
+                  <div className="segmented focus-threshold-segmented">
+                    {EXTENSION_THRESHOLD_PRESETS.map(mins => {
+                      const activePreset = !thresholdCustomMode && focusPrefs.extensionThresholdMinutes === mins
+                      return (
+                        <LiquidGlass
+                          as="button"
+                          key={mins}
+                          className={activePreset ? 'selected' : ''}
+                          onClick={() => {
+                            setThresholdCustomMode(false)
+                            setThresholdError(null)
+                            setThresholdCustomInput(String(mins))
+                            setFocusPrefs(prev => ({ ...prev, extensionThresholdMinutes: mins }))
+                          }}
+                          radius={999}
+                          bevelDepth={8}
+                          scale={18}
+                        >
+                          {mins}m
+                        </LiquidGlass>
+                      )
+                    })}
+                    <LiquidGlass
+                      as="button"
+                      className={thresholdCustomMode ? 'selected' : ''}
+                      onClick={() => {
+                        setThresholdCustomMode(true)
+                        setThresholdError(null)
+                        setThresholdCustomInput(String(focusPrefs.extensionThresholdMinutes))
+                      }}
+                      radius={999}
+                      bevelDepth={8}
+                      scale={18}
+                    >
+                      Custom
+                    </LiquidGlass>
+                  </div>
+                </div>
+                {thresholdCustomMode && (
+                  <form
+                    className="focus-threshold-custom-row"
+                    onSubmit={e => {
+                      e.preventDefault()
+                      const check = validateExtensionThresholdMinutes(thresholdCustomInput)
+                      if (!check.valid || check.minutes === undefined) {
+                        setThresholdError(check.error || 'Enter a valid number of minutes.')
+                        return
+                      }
+                      setThresholdError(null)
+                      setFocusPrefs(prev => ({ ...prev, extensionThresholdMinutes: check.minutes! }))
+                    }}
+                  >
+                    <label className="focus-threshold-custom-label">
+                      <span>Custom threshold</span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        aria-label="Custom extension threshold in minutes"
+                        value={thresholdCustomInput}
+                        onChange={e => {
+                          setThresholdCustomInput(e.target.value)
+                          if (thresholdError) setThresholdError(null)
+                        }}
+                        placeholder="10"
+                      />
+                      <span className="config-unit">min</span>
+                    </label>
+                    <LiquidGlass as="button" type="submit" className="soft-btn focus-threshold-apply" radius={999} bevelDepth={6} scale={16}>
+                      Apply
+                    </LiquidGlass>
+                    {thresholdError && <span className="focus-inline-error" role="alert">{thresholdError}</span>}
+                  </form>
+                )}
+              </div>
+
+              <div className="setting-row focus-setting-stack">
+                <div>
+                  <h3>Unused Focus Time</h3>
+                  <p>Choose what happens to remaining planned minutes when you use "Take Break Now" early.</p>
+                </div>
+                <div className="focus-policy-grid" role="radiogroup" aria-label="Unused focus time policy">
+                  {([
+                    { id: 'ask', title: 'Ask me every time', desc: 'Choose each time a focus block ends early (Default)' },
+                    { id: 'carry', title: 'Carry into next focus session', desc: 'Add all unused planned minutes to the next focus block' },
+                    { id: 'distribute', title: 'Distribute across remaining focus sessions', desc: 'Divide unused minutes evenly across remaining focus blocks' },
+                    { id: 'discard', title: 'Discard unused time', desc: 'Leave upcoming blocks unchanged and log unused minutes' },
+                  ] as const).map(opt => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={focusPrefs.unusedFocusPolicy === opt.id}
+                      className={`focus-policy-card ${focusPrefs.unusedFocusPolicy === opt.id ? 'selected' : ''}`}
+                      onClick={() => setFocusPrefs(prev => ({ ...prev, unusedFocusPolicy: opt.id }))}
+                    >
+                      <div className="focus-policy-card-head">
+                        <b>{opt.title}</b>
+                        {focusPrefs.unusedFocusPolicy === opt.id && <Check size={14} className="focus-policy-check" />}
+                      </div>
+                      <span>{opt.desc}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <FocusReminderSettingBlock
+                title="Remind me before focus ends"
+                subtitle="Alert before an active focus block finishes so you can save your work."
+                config={focusPrefs.focusReminder}
+                minutesText={focusReminderInput}
+                onMinutesTextChange={(val) => {
+                  setFocusReminderInput(val)
+                  const check = validateReminderMinutes(val)
+                  if (check.valid && check.minutes !== undefined) {
+                    setFocusPrefs(prev => ({
+                      ...prev,
+                      focusReminder: { ...prev.focusReminder, offsetSeconds: check.minutes! * 60 },
+                    }))
+                  }
+                }}
+                onMinutesBlur={() => {
+                  const check = validateReminderMinutes(focusReminderInput)
+                  if (!check.valid) {
+                    setFocusReminderInput(String(Math.max(1, Math.round(focusPrefs.focusReminder.offsetSeconds / 60))))
+                  }
+                }}
+                onToggle={(enabled) => setFocusPrefs(prev => ({
+                  ...prev,
+                  focusReminder: { ...prev.focusReminder, enabled },
+                }))}
+                onSoundChange={(sound) => setFocusPrefs(prev => ({
+                  ...prev,
+                  focusReminder: { ...prev.focusReminder, sound },
+                }))}
+                onVolumeChange={(volume) => setFocusPrefs(prev => ({
+                  ...prev,
+                  focusReminder: { ...prev.focusReminder, volume },
+                }))}
+                onPreview={() => {
+                  markAudioUserInteraction()
+                  playChronoSound(focusPrefs.focusReminder.sound, {
+                    volume: focusPrefs.focusReminder.volume,
+                    userInitiated: true,
+                  })
+                }}
+              />
+
+              <FocusReminderSettingBlock
+                title="Remind me before break ends"
+                subtitle="Alert before a short or long break ends so you can get ready to focus."
+                config={focusPrefs.breakReminder}
+                minutesText={breakReminderInput}
+                onMinutesTextChange={(val) => {
+                  setBreakReminderInput(val)
+                  const check = validateReminderMinutes(val)
+                  if (check.valid && check.minutes !== undefined) {
+                    setFocusPrefs(prev => ({
+                      ...prev,
+                      breakReminder: { ...prev.breakReminder, offsetSeconds: check.minutes! * 60 },
+                    }))
+                  }
+                }}
+                onMinutesBlur={() => {
+                  const check = validateReminderMinutes(breakReminderInput)
+                  if (!check.valid) {
+                    setBreakReminderInput(String(Math.max(1, Math.round(focusPrefs.breakReminder.offsetSeconds / 60))))
+                  }
+                }}
+                onToggle={(enabled) => setFocusPrefs(prev => ({
+                  ...prev,
+                  breakReminder: { ...prev.breakReminder, enabled },
+                }))}
+                onSoundChange={(sound) => setFocusPrefs(prev => ({
+                  ...prev,
+                  breakReminder: { ...prev.breakReminder, sound },
+                }))}
+                onVolumeChange={(volume) => setFocusPrefs(prev => ({
+                  ...prev,
+                  breakReminder: { ...prev.breakReminder, volume },
+                }))}
+                onPreview={() => {
+                  markAudioUserInteraction()
+                  playChronoSound(focusPrefs.breakReminder.sound, {
+                    volume: focusPrefs.breakReminder.volume,
+                    userInitiated: true,
+                  })
+                }}
+              />
             </div>
 
             <div className="privacy-note">
@@ -2768,7 +3540,7 @@ export default function App() {
                     activeFocus ? (
                       fmt(getPhaseRemainingTime(activeFocus, now))
                     ) : (
-                      fmt(Math.max(0, focusConfig.focusDuration * 60))
+                      fmt(Math.max(0, focusConfig.focusDuration))
                     )
                   ) : active ? (
                     active.mode === 'stopwatch' ? fmtHms(elapsed) : fmt(elapsed)
@@ -2783,69 +3555,130 @@ export default function App() {
               </div>
             </div>
 
-            <div className="immersive-controls immersive-autohide">
-              {clockMode === 'focus' ? (
-                !activeFocus ? (
+            <div className="immersive-controls-anchor immersive-autohide">
+              <div className="immersive-controls">
+                {clockMode === 'focus' ? (
+                  !activeFocus ? (
+                    <LiquidGlass
+                      as="button"
+                      className="primary-btn clock-start"
+                      onClick={startFocus}
+                      radius={999}
+                      bevelDepth={12}
+                      scale={32}
+                    >
+                      <Play size={17} fill="currentColor"/> Start focus session
+                    </LiquidGlass>
+                  ) : activeFocus.status === 'completed' ? (
+                    <LiquidGlass
+                      as="button"
+                      className="primary-btn"
+                      onClick={resetFocusToSetup}
+                      radius={999}
+                      bevelDepth={12}
+                      scale={24}
+                    >
+                      <Check size={16}/> Back to setup
+                    </LiquidGlass>
+                  ) : (
+                    <>
+                      <LiquidGlass
+                        as="button"
+                        className="primary-btn clock-start"
+                        onClick={activeFocus.status === 'running' ? pauseFocus : resumeFocus}
+                        radius={999}
+                        bevelDepth={12}
+                        scale={32}
+                      >
+                        {activeFocus.status === 'running' ? <Pause size={17}/> : <Play size={17}/>}
+                        {activeFocus.status === 'running' ? 'Pause' : 'Resume'}
+                      </LiquidGlass>
+                      {canTakeBreakNow && (
+                        <LiquidGlass
+                          as="button"
+                          className="soft-btn"
+                          onClick={handleTakeBreakNow}
+                          radius={999}
+                          bevelDepth={10}
+                          scale={22}
+                        >
+                          <Coffee size={16}/> Take Break Now
+                        </LiquidGlass>
+                      )}
+                      {(activeFocus.currentPhase === 'short_break' || activeFocus.currentPhase === 'long_break') && (
+                        <LiquidGlass
+                          as="button"
+                          className="soft-btn"
+                          onClick={skipActiveBreak}
+                          radius={999}
+                          bevelDepth={10}
+                          scale={22}
+                        >
+                          <FastForward size={16}/> End Break Now
+                        </LiquidGlass>
+                      )}
+                      <LiquidGlass
+                        as="button"
+                        className="soft-btn"
+                        onClick={finishFocusSession}
+                        radius={999}
+                        bevelDepth={10}
+                        scale={22}
+                      >
+                        <Check size={16}/> End session
+                      </LiquidGlass>
+                      <LiquidGlass
+                        as="button"
+                        className="round-btn"
+                        onClick={discardFocusSession}
+                        title="Discard session"
+                        radius={999}
+                        bevelDepth={10}
+                        scale={22}
+                      >
+                        <RotateCcw size={16}/>
+                      </LiquidGlass>
+                    </>
+                  )
+                ) : !active ? (
                   <LiquidGlass
                     as="button"
                     className="primary-btn clock-start"
-                    onClick={startFocus}
+                    onClick={clockMode === 'stopwatch' ? startStopwatch : startTimer}
+                    disabled={clockMode === 'timer' && (!Number(timerInput) || Number(timerInput) <= 0)}
                     radius={999}
                     bevelDepth={12}
                     scale={32}
                   >
-                    <Play size={17} fill="currentColor"/> Start focus session
-                  </LiquidGlass>
-                ) : activeFocus.status === 'completed' ? (
-                  <LiquidGlass
-                    as="button"
-                    className="primary-btn"
-                    onClick={resetFocusToSetup}
-                    radius={999}
-                    bevelDepth={12}
-                    scale={24}
-                  >
-                    <Check size={16}/> Back to setup
+                    <Play size={17} fill="currentColor"/> Start {clockMode === 'stopwatch' ? 'stopwatch' : 'timer'}
                   </LiquidGlass>
                 ) : (
                   <>
                     <LiquidGlass
                       as="button"
                       className="primary-btn clock-start"
-                      onClick={activeFocus.status === 'running' ? pauseFocus : resumeFocus}
+                      onClick={active.status === 'running' ? pause : resume}
                       radius={999}
                       bevelDepth={12}
                       scale={32}
                     >
-                      {activeFocus.status === 'running' ? <Pause size={17}/> : <Play size={17}/>}
-                      {activeFocus.status === 'running' ? 'Pause' : 'Resume'}
+                      {active.status === 'running' ? <Pause size={17}/> : <Play size={17}/>}
+                      {active.status === 'running' ? 'Pause' : 'Resume'}
                     </LiquidGlass>
-                    {(activeFocus.currentPhase === 'short_break' || activeFocus.currentPhase === 'long_break') && (
-                      <LiquidGlass
-                        as="button"
-                        className="soft-btn"
-                        onClick={skipActiveBreak}
-                        radius={999}
-                        bevelDepth={10}
-                        scale={22}
-                      >
-                        <FastForward size={16}/> Skip break
-                      </LiquidGlass>
-                    )}
                     <LiquidGlass
                       as="button"
                       className="soft-btn"
-                      onClick={finishFocusSession}
+                      onClick={stop}
                       radius={999}
                       bevelDepth={10}
                       scale={22}
                     >
-                      <Check size={16}/> End session
+                      <Check size={16}/> Finish
                     </LiquidGlass>
                     <LiquidGlass
                       as="button"
                       className="round-btn"
-                      onClick={discardFocusSession}
+                      onClick={reset}
                       title="Discard session"
                       radius={999}
                       bevelDepth={10}
@@ -2854,54 +3687,42 @@ export default function App() {
                       <RotateCcw size={16}/>
                     </LiquidGlass>
                   </>
-                )
-              ) : !active ? (
-                <LiquidGlass
-                  as="button"
-                  className="primary-btn clock-start"
-                  onClick={clockMode === 'stopwatch' ? startStopwatch : startTimer}
-                  disabled={clockMode === 'timer' && (!Number(timerInput) || Number(timerInput) <= 0)}
-                  radius={999}
-                  bevelDepth={12}
-                  scale={32}
-                >
-                  <Play size={17} fill="currentColor"/> Start {clockMode === 'stopwatch' ? 'stopwatch' : 'timer'}
-                </LiquidGlass>
-              ) : (
-                <>
-                  <LiquidGlass
-                    as="button"
-                    className="primary-btn clock-start"
-                    onClick={active.status === 'running' ? pause : resume}
-                    radius={999}
-                    bevelDepth={12}
-                    scale={32}
-                  >
-                    {active.status === 'running' ? <Pause size={17}/> : <Play size={17}/>}
-                    {active.status === 'running' ? 'Pause' : 'Resume'}
-                  </LiquidGlass>
-                  <LiquidGlass
-                    as="button"
-                    className="soft-btn"
-                    onClick={stop}
-                    radius={999}
-                    bevelDepth={10}
-                    scale={22}
-                  >
-                    <Check size={16}/> Finish
-                  </LiquidGlass>
-                  <LiquidGlass
-                    as="button"
-                    className="round-btn"
-                    onClick={reset}
-                    title="Discard session"
-                    radius={999}
-                    bevelDepth={10}
-                    scale={22}
-                  >
-                    <RotateCcw size={16}/>
-                  </LiquidGlass>
-                </>
+                )}
+              </div>
+
+              {showExtensionControls && (
+                <FocusExtensionDock
+                  inImmersive
+                  targetLabel={extensionTargetLabel}
+                  canExtend={canExtendNow}
+                  customOpen={customExtendOpen}
+                  customValue={customExtendInput}
+                  customError={customExtendError}
+                  onQuickExtend={(m) => {
+                    revealControls()
+                    handleExtendPhase(m)
+                  }}
+                  onToggleCustom={() => {
+                    revealControls()
+                    setCustomExtendOpen(prev => !prev)
+                    setCustomExtendError(null)
+                  }}
+                  onCustomValueChange={(val) => {
+                    revealControls()
+                    setCustomExtendInput(val)
+                    if (customExtendError) setCustomExtendError(null)
+                  }}
+                  onCustomSubmit={() => {
+                    revealControls()
+                    handleExtendPhase(customExtendInput)
+                  }}
+                  onCustomCancel={() => {
+                    revealControls()
+                    setCustomExtendOpen(false)
+                    setCustomExtendInput('')
+                    setCustomExtendError(null)
+                  }}
+                />
               )}
             </div>
           </main>
@@ -2918,6 +3739,187 @@ export default function App() {
               (clockMode !== 'focus' && (!active || active.status === 'paused'))
             ) && <span><kbd>R</kbd> {clockMode === 'focus' && activeFocus ? 'Discard' : 'Reset'}</span>}
           </footer>
+        </div>
+      )}
+
+      {/* Unused Focus Time Allocation Dialog */}
+      {allocationModalOpen && pendingAlloc && (
+        <div
+          className="modal-backdrop allocation-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unused-focus-modal-title"
+          onClick={e => {
+            if (e.target === e.currentTarget) {
+              setAllocationMinimizedId(pendingAlloc.id)
+            }
+          }}
+        >
+          <div className="modal allocation-modal" onClick={e => e.stopPropagation()}>
+            <LiquidGlass
+              as="button"
+              className="modal-close"
+              aria-label="Close unused focus time dialog"
+              onClick={() => setAllocationMinimizedId(pendingAlloc.id)}
+              radius={999}
+              bevelDepth={8}
+              scale={18}
+            >
+              <X size={18}/>
+            </LiquidGlass>
+            <div className="modal-icon"><Clock3 size={20}/></div>
+            <h2 id="unused-focus-modal-title">Unused focus time</h2>
+            <p>
+              You have <b>{formatSecondsFriendly(pendingAlloc.unusedSeconds)}</b> of planned focus time remaining.
+              {' '}How would you like to handle it?
+            </p>
+            <div className="allocation-disclaimer">
+              Unused planned time is not counted as actual study time.
+            </div>
+
+            {allocationEligibleCycles.length === 0 && (
+              <div className="allocation-unavailable-note" role="status">
+                There are no remaining focus blocks in this session, so unused time cannot be carried or distributed.
+              </div>
+            )}
+
+            <div className="allocation-options">
+              {(() => {
+                const count = allocationEligibleCycles.length
+                const carryPreview = count > 0
+                  ? `Adds +${formatSecondsFriendly(pendingAlloc.unusedSeconds)} to Cycle ${allocationEligibleCycles[0]} focus.`
+                  : 'Unavailable — no upcoming focus blocks.'
+                const distPlan = computeUnusedTimeAllocation(pendingAlloc.unusedSeconds, 'distribute', allocationEligibleCycles)
+                const distPreview = count === 0
+                  ? 'Unavailable — no upcoming focus blocks.'
+                  : count === 1
+                  ? `Adds +${formatSecondsFriendly(pendingAlloc.unusedSeconds)} to the 1 remaining focus block (Cycle ${allocationEligibleCycles[0]}).`
+                  : `Divides across ${count} remaining focus blocks (${formatSecondsFriendly(distPlan.targetCycles[0]?.addedSeconds ?? 0)} per block).`
+
+                return (
+                  <>
+                    <button
+                      type="button"
+                      className="allocation-option-btn"
+                      disabled={count === 0}
+                      onClick={() => handleResolveAllocation(pendingAlloc.id, 'carry')}
+                    >
+                      <b>Carry into next focus session</b>
+                      <span>{carryPreview}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="allocation-option-btn"
+                      disabled={count === 0}
+                      onClick={() => handleResolveAllocation(pendingAlloc.id, 'distribute')}
+                    >
+                      <b>Distribute across remaining focus sessions</b>
+                      <span>{distPreview}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="allocation-option-btn"
+                      onClick={() => handleResolveAllocation(pendingAlloc.id, 'discard')}
+                    >
+                      <b>Discard unused time</b>
+                      <span>Keeps remaining blocks unchanged and records {formatSecondsFriendly(pendingAlloc.unusedSeconds)} as discarded.</span>
+                    </button>
+                  </>
+                )
+              })()}
+            </div>
+
+            <label className="focus-toggle-label allocation-remember">
+              <input
+                type="checkbox"
+                checked={rememberAllocationChoice}
+                onChange={e => setRememberAllocationChoice(e.target.checked)}
+              />
+              <span>Remember this choice as my default</span>
+            </label>
+          </div>
+        </div>
+      )}
+
+      {/* Small Temporary Current Version Summary Popup */}
+      {whatsNewOpen && !isImmersive && (
+        <aside
+          className={`whats-new-region ${toast ? 'has-toast' : ''}`}
+          aria-label="What's new in Chrono v2"
+          onMouseEnter={() => setWhatsNewPaused(true)}
+          onMouseLeave={() => setWhatsNewPaused(false)}
+          onFocus={() => setWhatsNewPaused(true)}
+          onBlur={() => setWhatsNewPaused(false)}
+        >
+          <div className="whats-new-popup">
+            <div className="whats-new-head">
+              <div className="whats-new-head-left">
+                <span className="whats-new-badge">
+                  <Sparkles size={11} />
+                  <span>V2</span>
+                </span>
+                <b className="whats-new-title">Flexible Time Management</b>
+              </div>
+              <button
+                type="button"
+                className="chrono-toast-close"
+                onClick={dismissWhatsNew}
+                aria-label="Close version summary"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <ul className="whats-new-list">
+              <li><b>Extend Time:</b> +1m, +5m, +10m &amp; custom on Focus, Break &amp; Timer.</li>
+              <li><b>Early Transitions:</b> End Focus/Break early &amp; reuse unused time.</li>
+              <li><b>Phase Reminders:</b> Separate Focus &amp; Break alerts &amp; sounds.</li>
+            </ul>
+            <div className="whats-new-actions">
+              <button
+                type="button"
+                className="whats-new-link-btn"
+                onClick={() => {
+                  dismissWhatsNew()
+                  navigateTo('settings')
+                  window.setTimeout(() => {
+                    document.querySelector('.focus-settings-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                  }, 140)
+                }}
+              >
+                <Settings size={13} /> Open Settings
+              </button>
+              <button
+                type="button"
+                className="focus-ext-submit whats-new-gotit-btn"
+                onClick={dismissWhatsNew}
+              >
+                Determine
+              </button>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {/* Unobtrusive Transition Reminder & Status Toast */}
+      {toast && (
+        <div className="chrono-toast-region" role="status" aria-live="polite">
+          <div className={`chrono-toast tone-${toast.tone}`}>
+            <div className="chrono-toast-icon">
+              <Bell size={16} />
+            </div>
+            <div className="chrono-toast-body">
+              <b>{toast.title}</b>
+              <span>{toast.message}</span>
+            </div>
+            <button
+              type="button"
+              className="chrono-toast-close"
+              onClick={dismissToast}
+              aria-label="Dismiss notification"
+            >
+              <X size={14} />
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -3018,12 +4020,17 @@ const SessionRow = memo(function SessionRow({session,categories,editable=false,o
     ? `Break${session.subcategory && session.subcategory !== 'Break' ? ` · ${session.subcategory}` : ''}`
     : `${cat?.name||'Uncategorized'}${session.subcategory?` · ${session.subcategory}`:''}`
 
+  const extMins = session.focusMetadata?.extendedDuration
+    ? Math.round(session.focusMetadata.extendedDuration / 60)
+    : 0
+  const showExtMeta = extMins > 0 && !(session.notes || '').includes('extended')
+
   return (
     <div className="session-row">
       <div className="session-dot" style={{background: dotColor}}/>
       <div className="session-info">
         <b>{title}</b>
-        <span>{prettyDate(session.start)} · {timeLabel(session.start)} – {timeLabel(session.end)}</span>
+        <span>{prettyDate(session.start)} · {timeLabel(session.start)} – {timeLabel(session.end)}{showExtMeta ? ` · +${extMins}m extended` : ''}</span>
         {session.notes && <span className="session-notes">“{session.notes}”</span>}
       </div>
       <div className="session-duration">{durationLabel(session.duration)}</div>
@@ -3328,3 +4335,222 @@ const CalendarGrid = memo(function CalendarGrid({
     </div>
   );
 })
+
+function FocusExtensionDock({
+  inImmersive = false,
+  targetLabel = 'focus',
+  canExtend,
+  customOpen,
+  customValue,
+  customError,
+  onQuickExtend,
+  onToggleCustom,
+  onCustomValueChange,
+  onCustomSubmit,
+  onCustomCancel,
+}: {
+  inImmersive?: boolean
+  targetLabel?: 'focus' | 'timer'
+  canExtend: boolean
+  customOpen: boolean
+  customValue: string
+  customError: string | null
+  onQuickExtend: (minutes: number) => void
+  onToggleCustom: () => void
+  onCustomValueChange: (val: string) => void
+  onCustomSubmit: () => void
+  onCustomCancel: () => void
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  useEffect(() => {
+    if (customOpen) {
+      inputRef.current?.focus()
+    }
+  }, [customOpen])
+
+  const presets = [1, 5, 10] as const
+  const pauseHint = targetLabel === 'timer' ? 'Resume timer to extend' : 'Resume active phase to extend'
+  const ariaLabel = targetLabel === 'timer' ? 'Extend active timer' : 'Extend active phase'
+
+  return (
+    <div
+      className={`focus-extension-dock ${inImmersive ? 'in-immersive' : ''}`}
+      role="group"
+      aria-label={ariaLabel}
+      onClick={e => e.stopPropagation()}
+    >
+      <div className="focus-extension-pill">
+        <span className="focus-extension-label">Extend</span>
+        {presets.map(mins => (
+          <button
+            key={mins}
+            type="button"
+            className="focus-ext-btn"
+            disabled={!canExtend}
+            title={canExtend ? `Add ${mins} ${mins === 1 ? 'minute' : 'minutes'}` : pauseHint}
+            onClick={() => onQuickExtend(mins)}
+          >
+            +{mins}m
+          </button>
+        ))}
+        <button
+          type="button"
+          className={`focus-ext-btn ${customOpen ? 'active' : ''}`}
+          disabled={!canExtend}
+          aria-expanded={customOpen}
+          title={canExtend ? 'Enter custom extension duration' : pauseHint}
+          onClick={onToggleCustom}
+        >
+          Custom
+        </button>
+      </div>
+
+      {customOpen && (
+        <form
+          className="focus-ext-custom-form"
+          onSubmit={e => {
+            e.preventDefault()
+            onCustomSubmit()
+          }}
+        >
+          <input
+            ref={inputRef}
+            type="text"
+            inputMode="numeric"
+            aria-label="Custom extension minutes"
+            placeholder="min"
+            value={customValue}
+            disabled={!canExtend}
+            onChange={e => onCustomValueChange(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Escape') {
+                e.stopPropagation()
+                onCustomCancel()
+              }
+            }}
+          />
+          <span className="focus-ext-unit">min</span>
+          <button type="submit" className="focus-ext-submit" disabled={!canExtend}>
+            Add
+          </button>
+          <button type="button" className="focus-ext-cancel" onClick={onCustomCancel} aria-label="Cancel custom extension">
+            <X size={13} />
+          </button>
+          {customError && (
+            <div className="focus-ext-error" role="alert">
+              {customError}
+            </div>
+          )}
+        </form>
+      )}
+    </div>
+  )
+}
+
+function FocusReminderSettingBlock({
+  title,
+  subtitle,
+  config,
+  minutesText,
+  onMinutesTextChange,
+  onMinutesBlur,
+  onToggle,
+  onSoundChange,
+  onVolumeChange,
+  onPreview,
+}: {
+  title: string
+  subtitle: string
+  config: FocusPreferences['focusReminder']
+  minutesText: string
+  onMinutesTextChange: (val: string) => void
+  onMinutesBlur: () => void
+  onToggle: (enabled: boolean) => void
+  onSoundChange: (sound: ReminderSoundId) => void
+  onVolumeChange: (volume: number) => void
+  onPreview: () => void
+}) {
+  const minCheck = validateReminderMinutes(minutesText)
+  const volumePercent = Math.round(config.volume * 100)
+
+  return (
+    <div className="setting-row focus-setting-stack">
+      <div className="focus-reminder-head">
+        <div>
+          <h3>{title}</h3>
+          <p>{subtitle}</p>
+        </div>
+        <label className="focus-toggle-label focus-reminder-switch">
+          <input
+            type="checkbox"
+            checked={config.enabled}
+            onChange={e => onToggle(e.target.checked)}
+          />
+          <span>{config.enabled ? 'Enabled' : 'Disabled'}</span>
+        </label>
+      </div>
+
+      <div className={`focus-reminder-controls ${!config.enabled ? 'is-disabled' : ''}`}>
+        <label className="focus-reminder-field">
+          <span>Lead time</span>
+          <div className="focus-reminder-minutes-wrap">
+            <input
+              type="text"
+              inputMode="numeric"
+              aria-label={`${title} minutes before end`}
+              value={minutesText}
+              disabled={!config.enabled}
+              onChange={e => onMinutesTextChange(e.target.value)}
+              onBlur={onMinutesBlur}
+            />
+            <span className="config-unit">min before end</span>
+          </div>
+          {!minCheck.valid && config.enabled && (
+            <span className="focus-inline-error" role="alert">{minCheck.error}</span>
+          )}
+        </label>
+
+        <div className="focus-reminder-field">
+          <span>Notification sound</span>
+          <div className="focus-reminder-sound-row">
+            <CustomSelect
+              value={config.sound}
+              disabled={!config.enabled}
+              onChange={v => onSoundChange(v as ReminderSoundId)}
+              options={REMINDER_SOUND_OPTIONS.map(s => ({ value: s.id, label: s.label }))}
+            />
+            <LiquidGlass
+              as="button"
+              type="button"
+              className="soft-btn focus-preview-btn"
+              disabled={!config.enabled}
+              onClick={onPreview}
+              title={`Preview ${title.toLowerCase()} sound`}
+              radius={999}
+              bevelDepth={6}
+              scale={16}
+            >
+              <Volume2 size={14} /> Preview
+            </LiquidGlass>
+          </div>
+        </div>
+
+        <label className="focus-reminder-field">
+          <span>Volume ({volumePercent}%)</span>
+          <div className="focus-reminder-volume-wrap">
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              aria-label={`${title} volume`}
+              value={volumePercent}
+              disabled={!config.enabled}
+              onChange={e => onVolumeChange(Number(e.target.value) / 100)}
+            />
+          </div>
+        </label>
+      </div>
+    </div>
+  )
+}

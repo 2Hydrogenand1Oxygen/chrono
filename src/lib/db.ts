@@ -6,6 +6,8 @@
 import { supabase } from './supabase'
 import type { DbSession, DbCategory, DbUserPreferences } from './database.types'
 import { isNetworkError } from './offlineSync'
+import type { FocusIntervalMetadata } from './focusSession'
+import { normalizeFocusPreferences, type FocusPreferences } from './focusReminders'
 
 // ── App-side types (mirror App.tsx) ─────────────────────────────────────────
 export type AppSession = {
@@ -19,6 +21,7 @@ export type AppSession = {
   notes?: string
   cloudId?: string    // Supabase UUID if synced
   parentSessionId?: string
+  focusMetadata?: FocusIntervalMetadata
 }
 
 export type AppCategory = {
@@ -34,6 +37,7 @@ export type AppPreferences = {
   dailyGoalHours: number
   dayStartHour?: number
   weekStartsOn?: 'monday' | 'sunday'
+  focusSettings?: FocusPreferences
 }
 
 // ── Conversion helpers ───────────────────────────────────────────────────────
@@ -55,6 +59,7 @@ function dbSessionToApp(
     source: row.tracking_type,
     notes: row.notes ?? undefined,
     parentSessionId: (row as any).parent_session_id ?? undefined,
+    focusMetadata: (row as any).focus_metadata ?? undefined,
   }
 }
 
@@ -96,6 +101,7 @@ async function getAuthenticatedUserId(fallbackUserId?: string): Promise<string> 
 // Schema capability flags (memoized to prevent schema cache errors on unmigrated databases)
 let supportsParentSessionId: boolean | null = null
 let supportsFocusTrackingType: boolean | null = null
+let supportsFocusMetadata: boolean | null = null
 
 /**
  * Probes the remote Supabase PostgreSQL schema once to check if 'parent_session_id' exists.
@@ -112,6 +118,20 @@ export async function checkParentSessionIdSupport(): Promise<boolean> {
     throw error
   }
   supportsParentSessionId = false
+  return false
+}
+
+export async function checkFocusMetadataSupport(): Promise<boolean> {
+  if (supportsFocusMetadata !== null) return supportsFocusMetadata
+  const { error } = await supabase.from('sessions').select('focus_metadata').limit(1)
+  if (!error) {
+    supportsFocusMetadata = true
+    return true
+  }
+  if (isNetworkError(error)) {
+    throw error
+  }
+  supportsFocusMetadata = false
   return false
 }
 
@@ -142,18 +162,34 @@ export async function saveSession(
 
   if (existing) {
     if (options?.updateIfExists) {
-      const { error: updateErr } = await supabase
+      if (supportsFocusMetadata === null && session.focusMetadata) {
+        await checkFocusMetadataSupport()
+      }
+      const updatePayload: Record<string, unknown> = {
+        start_time: new Date(session.start).toISOString(),
+        end_time: new Date(session.end).toISOString(),
+        duration: session.duration,
+        category_id: cat?.cloudId ?? null,
+        subcategory: session.subcategory || null,
+        notes: session.notes ?? null,
+        updated_at: new Date().toISOString(),
+      }
+      if (session.focusMetadata && supportsFocusMetadata === true) {
+        updatePayload.focus_metadata = session.focusMetadata
+      }
+      let { error: updateErr } = await supabase
         .from('sessions')
-        .update({
-          start_time: new Date(session.start).toISOString(),
-          end_time: new Date(session.end).toISOString(),
-          duration: session.duration,
-          category_id: cat?.cloudId ?? null,
-          subcategory: session.subcategory || null,
-          notes: session.notes ?? null,
-          updated_at: new Date().toISOString(),
-        })
+        .update(updatePayload as any)
         .eq('id', existing.id as string)
+      if (updateErr && (updateErr.message?.includes('focus_metadata') || updateErr.code === 'PGRST204')) {
+        supportsFocusMetadata = false
+        delete updatePayload.focus_metadata
+        const retryRes = await supabase
+          .from('sessions')
+          .update(updatePayload as any)
+          .eq('id', existing.id as string)
+        updateErr = retryRes.error
+      }
       if (updateErr) throw updateErr
     }
     return existing.id as string
@@ -161,12 +197,15 @@ export async function saveSession(
 
   const uid = await getAuthenticatedUserId(userId)
 
-  // Proactively check if remote DB schema supports parent_session_id
+  // Proactively check if remote DB schema supports parent_session_id and focus_metadata
   if (supportsParentSessionId === null) {
     await checkParentSessionIdSupport()
   }
+  if (supportsFocusMetadata === null && session.focusMetadata) {
+    await checkFocusMetadataSupport()
+  }
 
-  const tryInsert = async (includeParent: boolean, allowFocusType: boolean) => {
+  const tryInsert = async (includeParent: boolean, allowFocusType: boolean, includeMetadata: boolean) => {
     let trackingType = session.source
     let notes = session.notes ?? null
 
@@ -194,6 +233,9 @@ export async function saveSession(
     if (includeParent && session.parentSessionId && supportsParentSessionId !== false) {
       payload.parent_session_id = session.parentSessionId
     }
+    if (includeMetadata && session.focusMetadata && supportsFocusMetadata !== false) {
+      payload.focus_metadata = session.focusMetadata
+    }
 
     return await supabase
       .from('sessions')
@@ -204,13 +246,24 @@ export async function saveSession(
 
   const wantParent = supportsParentSessionId === true && !!session.parentSessionId
   const wantFocus = supportsFocusTrackingType !== false
+  const wantMetadata = supportsFocusMetadata === true && !!session.focusMetadata
 
-  let { data, error } = await tryInsert(wantParent, wantFocus)
+  let { data, error } = await tryInsert(wantParent, wantFocus, wantMetadata)
 
-  // Fallback 1: If parent_session_id was sent but column doesn't exist in schema cache
+  // Fallback 1: If parent_session_id or focus_metadata was sent but column doesn't exist in schema cache
+  if (error && (error.message?.includes('focus_metadata') || error.code === 'PGRST204')) {
+    if (error.message?.includes('focus_metadata')) supportsFocusMetadata = false
+    if (error.message?.includes('parent_session_id')) supportsParentSessionId = false
+    const res = await tryInsert(supportsParentSessionId === true && !!session.parentSessionId, wantFocus, false)
+    data = res.data
+    error = res.error
+  } else if (!error && wantMetadata) {
+    supportsFocusMetadata = true
+  }
+
   if (error && (error.message?.includes('parent_session_id') || error.code === 'PGRST204')) {
     supportsParentSessionId = false
-    const res = await tryInsert(false, wantFocus)
+    const res = await tryInsert(false, wantFocus, supportsFocusMetadata === true && !!session.focusMetadata)
     data = res.data
     error = res.error
   } else if (!error && wantParent) {
@@ -220,7 +273,7 @@ export async function saveSession(
   // Fallback 2: If tracking_type check constraint fails for 'focus' or 'break'
   if (error && (error.message?.includes('tracking_type') || error.message?.includes('check constraint') || error.code === '23514')) {
     supportsFocusTrackingType = false
-    const res = await tryInsert(supportsParentSessionId === true, false)
+    const res = await tryInsert(supportsParentSessionId === true, false, supportsFocusMetadata === true && !!session.focusMetadata)
     data = res.data
     error = res.error
   } else if (!error && (session.source === 'focus' || session.source === 'break')) {
@@ -230,7 +283,7 @@ export async function saveSession(
   // Fallback 3: Both parent_session_id and focus tracking type unmigrated
   if (error && (error.message?.includes('parent_session_id') || error.code === 'PGRST204')) {
     supportsParentSessionId = false
-    const res = await tryInsert(false, false)
+    const res = await tryInsert(false, false, false)
     data = res.data
     error = res.error
   }
@@ -353,6 +406,9 @@ export async function fetchPreferences(): Promise<AppPreferences | null> {
     dailyGoalHours: row.daily_goal_hours,
     dayStartHour: typeof row.day_start_hour === 'number' ? row.day_start_hour : 0,
     weekStartsOn: row.week_start === 'sunday' ? 'sunday' : 'monday',
+    focusSettings: row.focus_settings && typeof row.focus_settings === 'object'
+      ? normalizeFocusPreferences(row.focus_settings)
+      : undefined,
   }
 }
 
@@ -371,6 +427,9 @@ export async function upsertPreferences(prefs: AppPreferences, userId?: string):
   if (prefs.weekStartsOn) {
     payload.week_start = prefs.weekStartsOn
   }
+  if (prefs.focusSettings) {
+    payload.focus_settings = normalizeFocusPreferences(prefs.focusSettings)
+  }
 
   const { error } = await supabase.from('user_preferences').upsert(
     payload as any,
@@ -379,7 +438,18 @@ export async function upsertPreferences(prefs: AppPreferences, userId?: string):
 
   if (error) {
     if (isNetworkError(error)) throw error
-    // If remote schema has not yet added custom columns, fall back to core schema
+    // First fallback: keep day_start_hour & week_start while omitting focus_settings if unmigrated
+    if (payload.focus_settings) {
+      const withoutFocus = { ...payload }
+      delete withoutFocus.focus_settings
+      const { error: errWithoutFocus } = await supabase.from('user_preferences').upsert(
+        withoutFocus as any,
+        { onConflict: 'user_id' }
+      )
+      if (!errWithoutFocus) return
+      if (isNetworkError(errWithoutFocus)) throw errWithoutFocus
+    }
+    // Second fallback: core schema only
     const fallback = {
       user_id: uid,
       theme: prefs.theme,

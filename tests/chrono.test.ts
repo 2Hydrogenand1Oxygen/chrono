@@ -31,14 +31,40 @@ import {
   resumeFocusSession,
   advanceFocusSession,
   skipBreak,
+  endBreakEarly,
   endFocusSession,
+  extendActiveFocusPhase,
+  extendActiveCountdownTimer,
+  takeBreakNow,
+  resolvePendingAllocation,
+  markPhaseReminderFired,
+  validateExtensionMinutes,
+  normalizeFocusSessionState,
   getPhaseRemainingTime,
+  getPhasePlannedEndAt,
+  getCountdownTimerRemaining,
+  getCountdownTimerPlannedEndAt,
   getFocusSessionTotals,
+  getFocusSessionAccounting,
   calculateEstimatedSessionDuration,
+  computeUnusedTimeAllocation,
+  buildIntervalMetadata,
+  buildTimerExtensionMetadata,
   FOCUS_PRESETS,
   type FocusSessionConfig,
   type FocusSessionState,
+  type CountdownTimerState,
 } from '../src/lib/focusSession.ts'
+import {
+  DEFAULT_FOCUS_PREFERENCES,
+  normalizeFocusPreferences,
+  areFocusPreferencesEqual,
+  validateExtensionThresholdMinutes,
+  validateReminderMinutes,
+  evaluatePhaseReminder,
+  shouldReArmReminderAfterExtension,
+  type FocusPreferences,
+} from '../src/lib/focusReminders.ts'
 import {
   formatCompactDuration,
   formatHmsDuration,
@@ -1610,4 +1636,476 @@ console.log('🧪 Starting Chrono automated test suite...\n')
   console.log('  ✔ Offline mode detection, persistent queue & reconnect reconciliation verified.\n')
 }
 
-console.log('🎉 All 21 test suites passed successfully!')
+// ── Test 22: Flexible Time Extensions, Validation, Dedupe & History ───────────
+{
+  console.log('▶ Test 22: Flexible time extensions, validation, dedupe & history')
+
+  const t0 = 1_750_000_000_000
+  const cfg: FocusSessionConfig = {
+    preset: 'deep_work',
+    focusDuration: 50 * 60, // 3000s
+    shortBreakDuration: 10 * 60, // 600s
+    longBreakDuration: 20 * 60,
+    totalCycles: 3,
+    longBreakEvery: 3,
+    autoStartNextPhase: true,
+    soundEnabled: true,
+  }
+
+  // 22A: Custom extension input validation edge cases
+  assert.equal(validateExtensionMinutes('').valid, false, 'Empty input rejected')
+  assert.equal(validateExtensionMinutes('   ').valid, false, 'Whitespace input rejected')
+  assert.equal(validateExtensionMinutes(0).valid, false, 'Zero rejected')
+  assert.equal(validateExtensionMinutes('0').valid, false, 'String zero rejected')
+  assert.equal(validateExtensionMinutes(-5).valid, false, 'Negative number rejected')
+  assert.equal(validateExtensionMinutes('-3').valid, false, 'Negative string rejected')
+  assert.equal(validateExtensionMinutes(2.5).valid, false, 'Decimal number rejected')
+  assert.equal(validateExtensionMinutes('1.5').valid, false, 'Decimal string rejected')
+  assert.equal(validateExtensionMinutes('abc').valid, false, 'Non-numeric rejected')
+  assert.equal(validateExtensionMinutes('5m').valid, false, 'Unit suffix rejected')
+  assert.equal(validateExtensionMinutes('1e2').valid, false, 'Scientific notation rejected')
+  assert.equal(validateExtensionMinutes(9999).valid, false, 'Extremely large value rejected')
+  const validCustom = validateExtensionMinutes('7')
+  assert.equal(validCustom.valid, true)
+  assert.equal(validCustom.minutes, 7)
+  assert.equal(validCustom.seconds, 420)
+
+  // 22B: Extend active focus by +5m at 43m elapsed (7m remaining -> 12m remaining)
+  let session = startFocusSession(createFocusSession(cfg, 'college', 'DSP'), t0)
+  const at43m = t0 + 43 * 60 * 1000
+  const prevEnd = getPhasePlannedEndAt(session)
+  assert.equal(prevEnd, t0 + 50 * 60 * 1000)
+
+  const extRes = extendActiveFocusPhase(session, 5, at43m)
+  assert.equal(extRes.ok, true)
+  session = extRes.session
+  assert.equal(getPhaseRemainingTime(session, at43m), 12 * 60, 'Remaining time increases from 7m to 12m')
+  assert.equal(getPhasePlannedEndAt(session), t0 + 55 * 60 * 1000, 'Planned end timestamp increases by 5m')
+  assert.equal(session.phaseElapsed, 0, 'Elapsed must NOT reset')
+  assert.equal(session.phaseStartedAt, t0, 'phaseStartedAt must NOT restart from zero')
+  assert.equal(session.intervals.length, 0, 'Extension must NOT create an extra session interval')
+  assert.equal(session.extensionHistory?.length, 1)
+  assert.equal(extRes.event?.eventType, 'phase_extended')
+  assert.equal(extRes.event?.phase, 'focus')
+  assert.equal(extRes.event?.addedSeconds, 300)
+  assert.equal(extRes.event?.previousPlannedEndAt, prevEnd)
+  assert.equal(extRes.event?.updatedPlannedEndAt, t0 + 55 * 60 * 1000)
+
+  // 22C: Duplicate quick-click protection (within dedupeWindowMs & requestId)
+  const dupClick = extendActiveFocusPhase(session, 5, at43m + 150, { dedupeWindowMs: 600 })
+  assert.equal(dupClick.ok, false)
+  assert.equal(dupClick.duplicate, true)
+  assert.equal(dupClick.session.phaseDuration, 55 * 60, 'Duplicate click must NOT add duration twice')
+  assert.equal(dupClick.session.extensionHistory?.length, 1)
+
+  const reqExt = extendActiveFocusPhase(session, 1, at43m + 1000, { requestId: 'req-1' })
+  assert.equal(reqExt.ok, true)
+  const dupReq = extendActiveFocusPhase(reqExt.session, 1, at43m + 2000, { requestId: 'req-1' })
+  assert.equal(dupReq.ok, false)
+  assert.equal(dupReq.duplicate, true)
+  assert.equal(dupReq.session.phaseDuration, 56 * 60)
+
+  // 22D: Extend while paused -> rejected without mutation
+  const paused = pauseFocusSession(reqExt.session, at43m + 2000)
+  const pausedExt = extendActiveFocusPhase(paused, 5, at43m + 3000)
+  assert.equal(pausedExt.ok, false, 'Cannot extend while paused')
+  assert.equal(pausedExt.session.phaseDuration, 56 * 60)
+
+  // 22E: Extend while transitioning (remaining <= 0) or after completion -> rejected
+  const resumed = resumeFocusSession(paused, at43m + 5000)
+  const expiredNow = t0 + 60 * 60 * 1000 // past 56m + 3s pause
+  const whileTransitioning = extendActiveFocusPhase(resumed, 5, expiredNow)
+  assert.equal(whileTransitioning.ok, false, 'Cannot extend once phase has reached 0 remaining')
+
+  // 22F: Extend active break by +5m -> actual break time updates, study time remains 0
+  const advToBreak = advanceFocusSession(resumed, t0 + 56 * 60 * 1000 + 3000)
+  assert.equal(advToBreak.completedIntervals.length, 1)
+  assert.equal(advToBreak.completedIntervals[0].duration, 56 * 60, 'Extended focus records full 56m actual study time')
+  let breakSession = advToBreak.session
+  assert.equal(breakSession.currentPhase, 'short_break')
+  const breakStart = breakSession.phaseStartedAt!
+  const breakExt = extendActiveFocusPhase(breakSession, 5, breakStart + 8 * 60 * 1000)
+  assert.equal(breakExt.ok, true)
+  assert.equal(breakExt.session.phaseDuration, 15 * 60, '10m break extended by +5m = 15m')
+  const afterBreak = advanceFocusSession(breakExt.session, breakStart + 15 * 60 * 1000)
+  assert.equal(afterBreak.completedIntervals[0].phase, 'short_break')
+  assert.equal(afterBreak.completedIntervals[0].duration, 15 * 60)
+
+  const endedCompleted = advanceFocusSession(
+    afterBreak.session,
+    breakStart + (15 + 50 + 10 + 50 + 20) * 60 * 1000
+  ).session
+  assert.equal(endedCompleted.status, 'completed')
+  const afterCompletionExt = extendActiveFocusPhase(endedCompleted, 5, Date.now())
+  assert.equal(afterCompletionExt.ok, false, 'Completed phase cannot be extended')
+
+  console.log('  ✔ Flexible time extensions, validation, dedupe & history verified.\n')
+}
+
+// ── Test 23: Early Phase Transitions & Unused Planned Focus Time Allocation ──
+{
+  console.log('▶ Test 23: Early phase transitions & unused planned focus time allocation')
+
+  const t0 = 1_750_100_000_000
+  const cfg: FocusSessionConfig = {
+    preset: 'custom',
+    focusDuration: 60 * 60, // 60m = 3600s
+    shortBreakDuration: 10 * 60, // 10m = 600s
+    longBreakDuration: 20 * 60, // 20m = 1200s
+    totalCycles: 4,
+    longBreakEvery: 4,
+    autoStartNextPhase: false,
+    soundEnabled: true,
+  }
+
+  // 23A: "Take Break Now" after 50m of 60m planned -> policy 'carry'
+  const s1 = startFocusSession(createFocusSession(cfg, 'work', 'Coding'), t0)
+  const tbCarry = takeBreakNow(s1, 'carry', t0 + 50 * 60 * 1000)
+  assert.equal(tbCarry.ok, true)
+  assert.equal(tbCarry.completedFocusInterval?.duration, 50 * 60, 'Actual study time recorded = 50m')
+  assert.equal(tbCarry.completedFocusInterval?.unusedPlannedDuration, 10 * 60, 'Unused planned = 10m')
+  assert.equal(tbCarry.completedFocusInterval?.completed, false)
+  assert.equal(tbCarry.session.currentPhase, 'short_break', 'Immediately starts scheduled break')
+  assert.equal(tbCarry.session.status, 'running', 'Break runs immediately even when autoStartNextPhase=false')
+  assert.equal(tbCarry.session.phaseDuration, 10 * 60, 'Break duration is NOT inflated with unused focus time')
+  assert.equal(tbCarry.allocationEvent?.action, 'carry')
+  assert.equal(tbCarry.allocationEvent?.reallocatedSeconds, 10 * 60)
+
+  // End Break Now after 6m -> next focus (Cycle 2) gets 60m + 10m = 70m immediately
+  const afterEndBreak = endBreakEarly(tbCarry.session, t0 + 56 * 60 * 1000)
+  assert.equal(afterEndBreak.currentPhase, 'focus')
+  assert.equal(afterEndBreak.currentCycle, 2)
+  assert.equal(afterEndBreak.status, 'running', 'End Break Now starts next focus immediately')
+  assert.equal(afterEndBreak.phaseDuration, 70 * 60, 'Carried 10m added to Cycle 2 focus (70m); break unused time NOT added')
+  const breakInt = afterEndBreak.intervals[afterEndBreak.intervals.length - 1]
+  assert.equal(breakInt.phase, 'short_break')
+  assert.equal(breakInt.duration, 6 * 60, 'Break recorded actual 6m')
+
+  // 23B: "Take Break Now" with policy 'ask' -> pendingAllocation persists & distributes across remaining cycles [3, 4]
+  // Note: Cycle 2 had 70m planned; suppose user ends after 55m (15m = 900s unused, wait test non-divisible: 59m59s -> 10m01s = 601s unused)
+  const c2Start = afterEndBreak.phaseStartedAt!
+  const tbAsk = takeBreakNow(afterEndBreak, 'ask', c2Start + (59 * 60 + 59) * 1000)
+  assert.equal(tbAsk.ok, true)
+  assert.ok(tbAsk.pendingAllocation, 'Pending allocation created when policy is ask')
+  assert.equal(tbAsk.pendingAllocation?.unusedSeconds, 601)
+
+  // Simulate refresh via JSON serialize + normalizeFocusSessionState
+  const restored = normalizeFocusSessionState(JSON.parse(JSON.stringify(tbAsk.session)))!
+  assert.equal(restored.pendingAllocation?.id, tbAsk.pendingAllocation?.id, 'Pending allocation survives browser refresh')
+
+  // Stale dialog from a different session ID must be rejected
+  const staleRes = resolvePendingAllocation(restored, 'alloc_wrong_id', 'distribute', c2Start + 3600_000)
+  assert.equal(staleRes.ok, false, 'Stale allocation ID must be rejected')
+
+  // Distribute 601s across remaining cycles [3, 4] -> 301s and 300s deterministically
+  const distRes = resolvePendingAllocation(restored, restored.pendingAllocation!.id, 'distribute', c2Start + 3605_000)
+  assert.equal(distRes.ok, true)
+  assert.equal(distRes.session.pendingAllocation, null)
+  assert.deepEqual(distRes.allocationEvent?.targetCycles, [
+    { cycle: 3, addedSeconds: 301 },
+    { cycle: 4, addedSeconds: 300 },
+  ])
+  // Double resolve same allocation -> rejected/idempotent
+  const doubleDist = resolvePendingAllocation(distRes.session, restored.pendingAllocation!.id, 'carry', c2Start + 3606_000)
+  assert.equal(doubleDist.ok, false, 'Cannot allocate same unused time twice')
+
+  // 23C: Single remaining focus block + Distribute -> single block gets 100%
+  const singleCheck = computeUnusedTimeAllocation(720, 'distribute', [4])
+  assert.equal(singleCheck.available, true)
+  assert.deepEqual(singleCheck.targetCycles, [{ cycle: 4, addedSeconds: 720 }])
+
+  // 23D: Final focus block (no remaining focus blocks) + saved 'carry' or 'distribute' -> safely recorded as discarded
+  const finalFocusCfg: FocusSessionConfig = { ...cfg, totalCycles: 1, longBreakEvery: 1 }
+  const finalSession = startFocusSession(createFocusSession(finalFocusCfg), t0)
+  const finalEarly = takeBreakNow(finalSession, 'carry', t0 + 40 * 60 * 1000)
+  assert.equal(finalEarly.ok, true)
+  assert.equal(finalEarly.session.currentPhase, 'long_break')
+  assert.equal(finalEarly.allocationEvent?.action, 'discard')
+  assert.equal(finalEarly.allocationEvent?.discardedSeconds, 20 * 60)
+  assert.equal(finalEarly.allocationEvent?.reason, 'no_remaining_focus_blocks')
+
+  // Final block with 'ask' -> carry/distribute rejected, discard allowed
+  const finalAsk = takeBreakNow(startFocusSession(createFocusSession(finalFocusCfg), t0), 'ask', t0 + 40 * 60 * 1000)
+  const badCarry = resolvePendingAllocation(finalAsk.session, finalAsk.pendingAllocation!.id, 'carry', t0 + 41 * 60 * 1000)
+  assert.equal(badCarry.ok, false, 'Cannot carry when no remaining focus blocks exist')
+  const validDiscard = resolvePendingAllocation(finalAsk.session, finalAsk.pendingAllocation!.id, 'discard', t0 + 41 * 60 * 1000)
+  assert.equal(validDiscard.ok, true)
+  assert.equal(validDiscard.allocationEvent?.discardedSeconds, 20 * 60)
+
+  // 23E: Extending focus BEFORE ending early counts extended planned duration in unused calculation
+  const extThenEarly = extendActiveFocusPhase(startFocusSession(cfg ? createFocusSession(cfg) : createFocusSession(DEFAULT_FOCUS_CONFIG), t0), 10, t0 + 55 * 60 * 1000)
+  assert.equal(extThenEarly.session.phaseDuration, 70 * 60)
+  const earlyAfterExt = takeBreakNow(extThenEarly.session, 'discard', t0 + 62 * 60 * 1000)
+  assert.equal(earlyAfterExt.completedFocusInterval?.duration, 62 * 60, 'Actual study time = 62m')
+  assert.equal(earlyAfterExt.completedFocusInterval?.unusedPlannedDuration, 8 * 60, 'Unused planned = 70m - 62m = 8m')
+  const acc = getFocusSessionAccounting(earlyAfterExt.session)
+  assert.equal(acc.actualFocusSeconds, 62 * 60)
+  assert.equal(acc.extendedFocusSeconds, 10 * 60)
+  assert.equal(acc.unusedFocusSeconds, 8 * 60)
+  assert.equal(acc.discardedFocusSeconds, 8 * 60)
+
+  // 23F: Focus interval metadata keeps isSessionBreak false (never corrupts analytics)
+  const meta = buildIntervalMetadata(earlyAfterExt.completedFocusInterval!, earlyAfterExt.session)
+  assert.equal(meta.actualDuration, 62 * 60)
+  assert.equal(meta.plannedDuration, 70 * 60)
+  assert.equal(isSessionBreak({ source: 'focus', notes: 'Focus cycle 1/4 · +10m extended · Ended early' }, []), false)
+  assert.equal(isSessionBreak({ source: 'break', notes: 'Short break (Cycle 1) · Ended early' }, []), true)
+
+  console.log('  ✔ Early phase transitions & unused planned focus time allocation verified.\n')
+}
+
+// ── Test 24: Independent Transition Reminders & Edge Cases ───────────────────
+{
+  console.log('▶ Test 24: Independent transition reminders & edge cases')
+
+  const t0 = 1_750_200_000_000
+  const cfg: FocusSessionConfig = {
+    preset: 'custom',
+    focusDuration: 60 * 60,
+    shortBreakDuration: 10 * 60,
+    longBreakDuration: 20 * 60,
+    totalCycles: 2,
+    longBreakEvery: 2,
+    autoStartNextPhase: true,
+    soundEnabled: true,
+  }
+  const prefs: FocusPreferences = {
+    extensionThresholdMinutes: 10,
+    unusedFocusPolicy: 'ask',
+    focusReminder: { enabled: true, offsetSeconds: 120, sound: 'gentle_chime', volume: 0.8 },
+    breakReminder: { enabled: true, offsetSeconds: 60, sound: 'soft_bell', volume: 0.6 },
+  }
+
+  let session = startFocusSession(createFocusSession(cfg), t0)
+
+  // 24A: Before offset (at 55m elapsed = 5m remaining) -> does not fire yet
+  const evalEarly = evaluatePhaseReminder(session, prefs, t0 + 55 * 60 * 1000)
+  assert.equal(evalEarly.shouldFire, false)
+  assert.equal(evalEarly.reason, 'not_yet')
+  assert.equal(evalEarly.msUntilTrigger, 3 * 60 * 1000)
+
+  // 24B: Extend BEFORE reminder fires -> moves to new end time, old reminder time does NOT fire
+  const extBefore = extendActiveFocusPhase(session, 5, t0 + 55 * 60 * 1000, { reminderPrefs: prefs })
+  assert.equal(extBefore.ok, true)
+  session = extBefore.session
+  const atOldOffset = evaluatePhaseReminder(session, prefs, t0 + 58 * 60 * 1000)
+  assert.equal(atOldOffset.shouldFire, false, 'Old 58m reminder must NOT fire after +5m extension')
+  const atNewOffset = evaluatePhaseReminder(session, prefs, t0 + 63 * 60 * 1000)
+  assert.equal(atNewOffset.shouldFire, true, 'Reminder fires at 63m (2m before 65m end)')
+  assert.equal(atNewOffset.sound, 'gentle_chime')
+
+  // Mark fired -> refresh / repeat evaluation does NOT replay
+  session = markPhaseReminderFired(session, atNewOffset.phaseId!, t0 + 63 * 60 * 1000)
+  const afterFired = evaluatePhaseReminder(session, prefs, t0 + 63 * 60 * 1000 + 5000)
+  assert.equal(afterFired.shouldFire, false)
+  assert.equal(afterFired.reason, 'already_fired')
+
+  // 24C: Extend AFTER reminder fired: +1m does NOT immediately replay; +5m re-arms cleanly
+  const tinyExt = extendActiveFocusPhase(session, 1, t0 + 64 * 60 * 1000, { reminderPrefs: prefs })
+  assert.equal(evaluatePhaseReminder(tinyExt.session, prefs, t0 + 64 * 60 * 1000).shouldFire, false, '+1m extension after firing must not replay')
+  const bigExt = extendActiveFocusPhase(tinyExt.session, 5, t0 + 64 * 60 * 1000 + 1000, { reminderPrefs: prefs })
+  assert.equal(shouldReArmReminderAfterExtension('focus', 7 * 60 - 1, prefs), true)
+  const evalBigWait = evaluatePhaseReminder(bigExt.session, prefs, t0 + 64 * 60 * 1000 + 1000)
+  assert.equal(evalBigWait.shouldFire, false)
+  assert.equal(evalBigWait.reason, 'not_yet', 'Meaningful extension re-arms reminder for future offset')
+
+  // 24D: Pause & Resume -> paused never fires, resumed preserves remaining or already-fired
+  const pausedSession = pauseFocusSession(session, t0 + 63 * 60 * 1000) // already fired
+  assert.equal(evaluatePhaseReminder(pausedSession, prefs, t0 + 99 * 60 * 1000).shouldFire, false)
+  const freshBeforeReminder = startFocusSession(createFocusSession(cfg), t0)
+  const pausedFresh = pauseFocusSession(freshBeforeReminder, t0 + 50 * 60 * 1000) // 10m left
+  assert.equal(evaluatePhaseReminder(pausedFresh, prefs, t0 + 99 * 60 * 1000).shouldFire, false, 'Paused phase never fires reminder')
+  const resumedFresh = resumeFocusSession(pausedFresh, t0 + 70 * 60 * 1000) // still 10m left
+  assert.equal(evaluatePhaseReminder(resumedFresh, prefs, t0 + 78 * 60 * 1000).shouldFire, true, 'Resumed phase fires at 2m remaining')
+
+  // 24E: Independent Break reminder (different sound/offset) & disabled toggle
+  const inBreak = takeBreakNow(freshBeforeReminder, 'discard', t0 + 40 * 60 * 1000).session
+  assert.equal(inBreak.currentPhase, 'short_break')
+  const breakEval = evaluatePhaseReminder(inBreak, prefs, t0 + 49 * 60 * 1000) // 9m of 10m break
+  assert.equal(breakEval.shouldFire, true)
+  assert.equal(breakEval.sound, 'soft_bell', 'Break reminder uses independent sound')
+
+  const disabledBreakPrefs: FocusPreferences = { ...prefs, breakReminder: { ...prefs.breakReminder, enabled: false } }
+  assert.equal(evaluatePhaseReminder(inBreak, disabledBreakPrefs, t0 + 49 * 60 * 1000).shouldFire, false)
+
+  // 24F: Short phase (phaseDuration <= offsetSeconds) suppressed cleanly
+  const shortCfg: FocusSessionConfig = { ...cfg, focusDuration: 2 * 60 } // 2m focus, 2m reminder
+  const shortFocus = startFocusSession(createFocusSession(shortCfg), t0)
+  const shortEval = evaluatePhaseReminder(shortFocus, prefs, t0 + 1000)
+  assert.equal(shortEval.shouldFire, false)
+  assert.equal(shortEval.reason, 'too_short')
+
+  // 24G: Completed / slept-past phase never fires reminder when advanceFocusSession runs first
+  const advExpired = advanceFocusSession(freshBeforeReminder, t0 + 65 * 60 * 1000)
+  assert.equal(advExpired.completedIntervals.length, 1)
+  assert.equal(evaluatePhaseReminder(advExpired.session, prefs, t0 + 65 * 60 * 1000).shouldFire, false)
+
+  console.log('  ✔ Independent transition reminders & edge cases verified.\n')
+}
+
+// ── Test 25: Focus Settings Validation, Normalization & Cloud Sync Queue ─────
+{
+  console.log('▶ Test 25: Focus settings validation, normalization & offline sync')
+
+  assert.equal(validateExtensionThresholdMinutes('').valid, false)
+  assert.equal(validateExtensionThresholdMinutes(0).valid, false)
+  assert.equal(validateExtensionThresholdMinutes(4.5).valid, false)
+  assert.equal(validateExtensionThresholdMinutes(15).valid, true)
+
+  assert.equal(validateReminderMinutes(0).valid, false)
+  assert.equal(validateReminderMinutes(150).valid, false)
+  assert.equal(validateReminderMinutes('2').valid, true)
+
+  // Legacy / corrupted user preferences fall back safely to defaults
+  const normalized = normalizeFocusPreferences({ extensionThresholdMinutes: -5, unusedFocusPolicy: 'invalid', focusReminder: { volume: 99, sound: 'unknown' } })
+  assert.equal(normalized.extensionThresholdMinutes, DEFAULT_FOCUS_PREFERENCES.extensionThresholdMinutes)
+  assert.equal(normalized.unusedFocusPolicy, 'ask')
+  assert.equal(normalized.focusReminder.volume, 1)
+  assert.equal(normalized.focusReminder.sound, 'gentle_chime')
+  assert.equal(areFocusPreferencesEqual(undefined, DEFAULT_FOCUS_PREFERENCES), true)
+
+  // Offline queue preserves focusSettings and focusMetadata
+  let q = createEmptySyncQueue()
+  const customPrefs: FocusPreferences = {
+    extensionThresholdMinutes: 15,
+    unusedFocusPolicy: 'distribute',
+    focusReminder: { enabled: true, offsetSeconds: 180, sound: 'warm_pulse', volume: 0.5 },
+    breakReminder: { enabled: false, offsetSeconds: 60, sound: 'minimal_tap', volume: 0.4 },
+  }
+  q = enqueuePreferencesUpsert(q, { theme: 'dark', dailyGoalHours: 5, dayStartHour: 4, weekStartsOn: 'sunday', focusSettings: customPrefs })
+  const reconciled = reconcileCloudWithPendingQueue([], [], null, q)
+  assert.equal(reconciled.prefs?.focusSettings?.unusedFocusPolicy, 'distribute')
+  assert.equal(reconciled.prefs?.focusSettings?.focusReminder.sound, 'warm_pulse')
+
+  console.log('  ✔ Focus settings validation, normalization & offline sync verified.\n')
+}
+
+// ── Test 26: Migration 006 & Backward Compatibility ──────────────────────────
+{
+  console.log('▶ Test 26: Migration 006 & backward compatibility')
+
+  const mig6Path = path.resolve('supabase', 'migrations', '006_focus_sessions_v2.sql')
+  assert.ok(fs.existsSync(mig6Path), '006_focus_sessions_v2.sql must exist')
+  const mig6 = fs.readFileSync(mig6Path, 'utf-8')
+  assert.ok(mig6.includes('focus_settings'), 'Migration 006 must add focus_settings to user_preferences')
+  assert.ok(mig6.includes('focus_metadata'), 'Migration 006 must add focus_metadata to sessions')
+  assert.ok(mig6.includes('IF NOT EXISTS'), 'Migration 006 must be idempotent / backward-compatible')
+
+  console.log('  ✔ Migration 006 & backward compatibility verified.\n')
+}
+
+// ── Test 27: Countdown Timer Extensions, Validation, Pause/Resume & History ─
+{
+  console.log('▶ Test 27: Countdown Timer extensions, validation, pause/resume & history')
+
+  const t0 = 1_750_300_000_000
+  let timer: CountdownTimerState = {
+    id: 'tmr_1',
+    mode: 'timer',
+    status: 'running',
+    startedAt: t0,
+    elapsed: 0,
+    duration: 25 * 60, // 1500s
+    baseDuration: 25 * 60,
+    extendedDuration: 0,
+    extensionHistory: [],
+    category: 'work',
+    subcategory: 'Deep Work',
+  }
+
+  // 27A: Threshold check example -> at 15m remaining with 10m threshold: hidden; at 4m remaining: visible
+  const at10m = t0 + 10 * 60 * 1000
+  assert.equal(getCountdownTimerRemaining(timer, at10m), 15 * 60)
+  const at21m = t0 + 21 * 60 * 1000
+  assert.equal(getCountdownTimerRemaining(timer, at21m), 4 * 60)
+
+  // 27B: Extend running timer by +5m -> remaining 9m, planned end +5m, startedAt & elapsed untouched
+  const extRes = extendActiveCountdownTimer(timer, 5, at21m)
+  assert.equal(extRes.ok, true)
+  timer = extRes.timer
+  assert.equal(getCountdownTimerRemaining(timer, at21m), 9 * 60)
+  assert.equal(getCountdownTimerPlannedEndAt(timer), t0 + 30 * 60 * 1000)
+  assert.equal(timer.startedAt, t0, 'startedAt must NOT reset on extension')
+  assert.equal(timer.elapsed, 0, 'elapsed must NOT reset on extension')
+  assert.equal(timer.baseDuration, 25 * 60)
+  assert.equal(timer.extendedDuration, 5 * 60)
+  assert.equal(timer.extensionHistory?.length, 1)
+  assert.equal(extRes.event?.eventType, 'timer_extended')
+  assert.equal(extRes.event?.phase, 'timer')
+
+  // 27C: Duplicate quick click & requestId protection
+  const dupClick = extendActiveCountdownTimer(timer, 5, at21m + 150, { dedupeWindowMs: 600 })
+  assert.equal(dupClick.ok, false)
+  assert.equal(dupClick.duplicate, true)
+  assert.equal(dupClick.timer.duration, 30 * 60)
+
+  const reqExt = extendActiveCountdownTimer(timer, '2', at21m + 1000, { requestId: 'tmr-req-1' })
+  assert.equal(reqExt.ok, true)
+  timer = reqExt.timer
+  assert.equal(timer.duration, 32 * 60)
+  const dupReq = extendActiveCountdownTimer(timer, '2', at21m + 2000, { requestId: 'tmr-req-1' })
+  assert.equal(dupReq.ok, false)
+  assert.equal(dupReq.duplicate, true)
+
+  // 27D: Pause -> extend rejected -> wait 5m paused -> resume -> extend +1m -> accurate planned end
+  const pauseAt = t0 + 22 * 60 * 1000
+  const pausedTimer: CountdownTimerState = {
+    ...timer,
+    status: 'paused',
+    startedAt: null,
+    elapsed: 22 * 60,
+  }
+  const pausedAttempt = extendActiveCountdownTimer(pausedTimer, 5, pauseAt + 10_000)
+  assert.equal(pausedAttempt.ok, false, 'Paused timer cannot be extended')
+  assert.equal(pausedAttempt.timer.duration, 32 * 60)
+
+  const resumeAt = pauseAt + 5 * 60 * 1000
+  let resumedTimer: CountdownTimerState = {
+    ...pausedTimer,
+    status: 'running',
+    startedAt: resumeAt,
+  }
+  const postResumeExt = extendActiveCountdownTimer(resumedTimer, 1, resumeAt + 60_000)
+  assert.equal(postResumeExt.ok, true)
+  resumedTimer = postResumeExt.timer
+  assert.equal(resumedTimer.duration, 33 * 60)
+  // 22m before pause + 1m since resume = 23m elapsed -> 10m left at resumeAt + 1m
+  assert.equal(getCountdownTimerRemaining(resumedTimer, resumeAt + 60_000), 10 * 60)
+  assert.equal(getCountdownTimerPlannedEndAt(resumedTimer), resumeAt + 11 * 60 * 1000)
+
+  // 27E: Invalid inputs, stopwatch rejection & finishing/expired rejection
+  assert.equal(extendActiveCountdownTimer(resumedTimer, 1.5, resumeAt + 61_000).ok, false)
+  assert.equal(extendActiveCountdownTimer(resumedTimer, 0, resumeAt + 61_000).ok, false)
+  assert.equal(extendActiveCountdownTimer(resumedTimer, 'abc', resumeAt + 61_000).ok, false)
+  assert.equal(extendActiveCountdownTimer(resumedTimer, 9999, resumeAt + 61_000).ok, false)
+  assert.equal(extendActiveCountdownTimer(resumedTimer, 5, resumeAt + 20 * 60 * 1000).ok, false, 'Expired timer cannot extend')
+  assert.equal(
+    extendActiveCountdownTimer({ ...resumedTimer, mode: 'stopwatch' }, 5, resumeAt + 61_000).ok,
+    false,
+    'Stopwatch cannot be extended'
+  )
+
+  // 27F: Mini Clock & metadata accounting compatibility
+  const meta = buildTimerExtensionMetadata(resumedTimer, 33 * 60, true)
+  assert.equal(meta.phase, 'timer')
+  assert.equal(meta.basePlannedDuration, 25 * 60)
+  assert.equal(meta.extendedDuration, 8 * 60)
+  assert.equal(meta.plannedDuration, 33 * 60)
+  assert.equal(meta.actualDuration, 33 * 60)
+  assert.equal(meta.extensions?.length, 3)
+  assert.equal(isSessionBreak({ source: 'timer', focusMetadata: meta }, []), false)
+
+  const miniSnap = getMiniClockSnapshot({
+    clockMode: 'timer',
+    active: resumedTimer,
+    completedTimer: null,
+    activeFocus: null,
+    focusConfig: { preset: 'deep_work', focusDuration: 3000, shortBreakDuration: 600, longBreakDuration: 1200, totalCycles: 3, longBreakEvery: 3, autoStartNextPhase: false, soundEnabled: true },
+    timerInput: '25',
+  }, resumeAt + 60_000)
+  assert.equal(miniSnap.timeText, '10:00', 'Mini clock immediately reflects extended countdown remaining time')
+
+  console.log('  ✔ Countdown Timer extensions, validation, pause/resume & history verified.\n')
+}
+
+console.log('🎉 All 27 test suites passed successfully!')

@@ -21,6 +21,7 @@ export interface Database {
           subcategory: string | null
           notes: string | null
           parent_session_id?: string | null
+          focus_metadata?: Json | null
           created_at: string
           updated_at: string
         }
@@ -36,6 +37,7 @@ export interface Database {
           subcategory?: string | null
           notes?: string | null
           parent_session_id?: string | null
+          focus_metadata?: Json | null
           created_at?: string
           updated_at?: string
         }
@@ -51,6 +53,7 @@ export interface Database {
           subcategory?: string | null
           notes?: string | null
           parent_session_id?: string | null
+          focus_metadata?: Json | null
           created_at?: string
           updated_at?: string
         }
@@ -107,6 +110,7 @@ export interface Database {
           daily_goal_hours: number
           day_start_hour?: number | null
           week_start?: 'monday' | 'sunday' | null
+          focus_settings?: Json | null
           created_at: string
           updated_at: string
         }
@@ -116,6 +120,7 @@ export interface Database {
           daily_goal_hours?: number
           day_start_hour?: number | null
           week_start?: 'monday' | 'sunday' | null
+          focus_settings?: Json | null
           created_at?: string
           updated_at?: string
         }
@@ -125,6 +130,7 @@ export interface Database {
           daily_goal_hours?: number
           day_start_hour?: number | null
           week_start?: 'monday' | 'sunday' | null
+          focus_settings?: Json | null
           created_at?: string
           updated_at?: string
         }

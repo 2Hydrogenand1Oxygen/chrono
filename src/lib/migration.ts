@@ -14,6 +14,7 @@
 import { supabase } from './supabase'
 import { upsertCategory, saveSession, upsertPreferences } from './db'
 import type { AppSession, AppCategory, AppPreferences } from './db'
+import { normalizeFocusPreferences, type FocusPreferences } from './focusReminders'
 
 const STORE_KEY = 'chrono-v1'
 const MIGRATION_DONE_KEY = 'chrono-migration-done'
@@ -25,6 +26,7 @@ export type LocalData = {
   goal: string
   dayStartHour?: number
   weekStartsOn?: 'monday' | 'sunday'
+  focusPreferences?: FocusPreferences
 }
 
 export type MigrationResult = {
@@ -50,6 +52,8 @@ export function readLocalData(): LocalData | null {
       subcategory: s.subcategory ?? '',
       source: s.source ?? 'stopwatch',
       notes: s.notes,
+      parentSessionId: s.parentSessionId,
+      focusMetadata: s.focusMetadata,
     }))
     const categories: AppCategory[] = (parsed.categories ?? []).map((c: AppCategory) => ({
       id: c.id,
@@ -64,6 +68,7 @@ export function readLocalData(): LocalData | null {
       goal: String(parsed.goal ?? '4'),
       dayStartHour: typeof parsed.dayStartHour === 'number' ? parsed.dayStartHour : 0,
       weekStartsOn: parsed.weekStartsOn === 'sunday' ? 'sunday' : 'monday',
+      focusPreferences: parsed.focusPreferences ? normalizeFocusPreferences(parsed.focusPreferences) : undefined,
     }
   } catch {
     return null
@@ -128,6 +133,7 @@ export async function migrateLocalToCloud(data: LocalData): Promise<MigrationRes
       dailyGoalHours: Math.max(1, Number(data.goal) || 4),
       dayStartHour: data.dayStartHour ?? 0,
       weekStartsOn: data.weekStartsOn ?? 'monday',
+      focusSettings: data.focusPreferences,
     })
   } catch (err) {
     result.errors.push(`Preferences: ${(err as Error).message}`)
