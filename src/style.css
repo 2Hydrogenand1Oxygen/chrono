@@ -1041,8 +1041,10 @@ button:disabled {
   background: var(--surface-glass);
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow-elevated);
-  backdrop-filter: var(--blur-elevated);
-  -webkit-backdrop-filter: var(--blur-elevated);
+  /* Keep overflow visible for dropdowns/dock while avoiding nested Chromium backdrop-filter tile seams */
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1050,33 +1052,25 @@ button:disabled {
   box-sizing: border-box;
 }
 
-/* Soft ambient lighting aura behind the clock */
+/* Soft ambient lighting aura clipped cleanly inside the clock card */
 .unified-clock-card::before {
   content: "";
   position: absolute;
-  top: -20%;
-  left: 20%;
-  width: min(440px, 80%);
-  height: min(320px, 80%);
-  border-radius: 50%;
-  background: radial-gradient(circle, var(--accent-glow), transparent 70%);
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(ellipse 68% 48% at 50% 4%, var(--accent-glow), transparent 72%);
   pointer-events: none;
-  filter: blur(35px);
-  max-width: 100%;
+  z-index: 0;
 }
 
 .unified-clock-card::after {
   content: "";
   position: absolute;
-  bottom: -20%;
-  left: 5%;
-  width: min(400px, 75%);
-  height: min(300px, 75%);
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(var(--accent-rgb), 0.08), transparent 70%);
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(ellipse 60% 44% at 24% 96%, rgba(var(--accent-rgb), 0.08), transparent 72%);
   pointer-events: none;
-  filter: blur(40px);
-  max-width: 100%;
+  z-index: 0;
 }
 
 .unified-clock-card > * {
@@ -4548,7 +4542,7 @@ button:disabled {
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }
 
@@ -4559,7 +4553,7 @@ button:disabled {
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }
 
